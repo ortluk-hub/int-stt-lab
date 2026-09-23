@@ -78,6 +78,7 @@ class ASRDataset(torch.utils.data.Dataset):
         # Load manifest entries
         self.entries = []
         print(f"Loading manifest from {manifest_path}...")
+        print(f"Manifest path: {manifest_path}")
         with open(self.manifest_path, 'r', encoding='utf-8') as f:
             for line in f:
                 entry = json.loads(line.strip())
@@ -128,7 +129,7 @@ class ASRDataset(torch.utils.data.Dataset):
             # Fallback: construct from audio_path
             audio_rel = entry.get('audio_path', '')
             stem = Path(audio_rel).stem
-            feature_rel = f"{self.feature_dir.name}/{stem}.npy"
+            feature_rel = f"{stem}.npy"
         
         feature_path = self.feature_dir / feature_rel if not Path(feature_rel).is_absolute() else Path(feature_rel)
         

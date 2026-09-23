@@ -1,0 +1,1010 @@
+"""
+CPU-optimized integer operations for AMD FX-4300 (Piledriver architecture)
+Implements integer-only neural network operations optimized for:
+- SSE4.1/4.2 (128-bit integer vector operations)
+- AVX (256-bit floating-point for conversion assistance)
+- FMA4 (AMD's fused multiply-add, different from Intel's FMA3)
+- BMI1/POPCNT/LZCNT for bit manipulation
+- No AVX2, BMI2, or FMA3
+
+Focus: int8 precision with int32 accumulation to prevent overflow
+"""
+
+import numpy as np
+import numba
+from numba import jit, vectorize, guvectorize
+from numba import int8, int32, float64
+import math
+from typing import Optional, Union
+
+# Check CPU capabilities at runtime
+def get_cpu_flags():
+    """Get available CPU instruction flags"""
+    try:
+        with open('/proc/cpuinfo', 'r') as f:
+            for line in f:
+                if line.startswith('flags'):
+                    return set(line.strip().split(':')[1].strip().split())
+    except:
+        return set()
+
+CPU_FLAGS = get_cpu_flags()
+
+def has_sse4_1():
+    return 'sse4_1' in CPU_FLAGS
+
+def has_sse4_2():
+    return 'sse4_2' in CPU_FLAGS
+
+def has_avx():
+    return 'avx' in CPU_FLAGS
+
+def has_fma4():
+    return 'fma4' in CPU_FLAGS
+
+def has_fma3():  # Intel FMA3
+    return 'fma' in CPU_FLAGS and not has_fma4()
+
+def has_bmi1():
+    return 'bmi1' in CPU_FLAGS
+
+def has_popcnt():
+    return 'popcnt' in CPU_FLAGS
+
+def has_lzcnt():
+    return 'lzcnt' in CPU_FLAGS
+
+@jit(nopython=True, cache=True)
+def int8_gemm_reference(A, B, bias=None, scale_output=1.0, zero_point=0):
+    """
+    Reference implementation of int8 GEMM: C = A * B + bias
+    A: (M, K) int8
+    B: (K, N) int8  
+    bias: (N,) int32 or None
+    scale_output: float scaling factor for requantization
+    zero_point: int32 zero point for output
+    
+    Returns: C (M, N) int8 (requantized) and C_accum (M, N) int32 (accumulator)
+    """
+    M, K = A.shape
+    K2, N = B.shape
+    assert K == K2, "Inner dimensions must match"
+    
+    # Accumulate in int32 to prevent overflow
+    C_accum = np.zeros((M, N), dtype=np.int32)
+    
+    # Standard matrix multiplication with int8 inputs, int32 accumulation
+    for i in range(M):
+        for j in range(N):
+            for k in range(K):
+                C_accum[i, j] += int(A[i, k]) * int(B[k, j])
+    
+    # Add bias if provided
+    if bias is not None:
+        C_accum += bias.reshape(1, N)
+    
+    # Requantize to int8: apply scaling and zero point, then clip
+    C_float = C_accum.astype(np.float64) * scale_output
+    C_float += zero_point
+    C_int8 = np.round(C_float).clip(-128, 127).astype(np.int8)
+    
+    return C_int8, C_accum
+
+# Fix for guvectorize - use numba types
+@guvectorize([(int8[:,:], int8[:,:], int8[:,:])], 
+             '(m,k),(k,n)->(m,n)', 
+             target='parallel')  # Use multiple cores
+def int8_gemm_guvectorized(A, B, C):
+    """
+    GPU-style vectorized int8 GEMM using numba guvectorize
+    Parallelized across CPU cores
+    """
+    M, K = A.shape
+    N = B.shape[1]
+    
+    for i in range(M):
+        for j in range(N):
+            tmp = 0
+            for k in range(K):
+                tmp += A[i, k] * B[k, j]
+            C[i, j] = tmp
+
+@jit(nopython=True, cache=True, fastmath=True)
+def relu_int8(x, zero_point=0):
+    """
+    Integer ReLU activation: max(0, x - zero_point) + zero_point
+    Works with int8 inputs/outputs
+    """
+    # Convert to int32 to prevent issues with subtraction
+    x_int32 = x.astype(np.int32)
+    zp_int32 = np.int32(zero_point)
+    
+    # ReLU: max(0, x - zp) + zp
+    result = np.where(x_int32 > zp_int32, x_int32, zp_int32)
+    
+    # Clip back to int8 range and convert
+    return np.clip(result, -128, 127).astype(np.int8)
+
+@jit(nopython=True, cache=True)
+def sigmoid_int8_approx(x, scale=1.0, zero_point=0):
+    """
+    Approximate sigmoid for integer arithmetic
+    Uses piecewise linear approximation optimized for int8
+    Input: int8 values
+    Output: int8 values (scaled to [0, 255] then shifted by zero_point)
+    """
+    # Convert to float for computation
+    x_float = x.astype(np.float64)
+    
+    # Apply scaling (if needed)
+    x_scaled = x_float * scale
+    
+    # Sigmoid approximation: 1 / (1 + exp(-x))
+    # For integer implementation, we use a piecewise linear approximation
+    # that's efficient to compute with integer operations
+    
+    # Clamp input range for stability
+    x_clipped = np.clip(x_scaled, -10.0, 10.0)
+    
+    # Fast sigmoid approximation
+    # Using: 0.5 * tanh(0.5 * x) + 0.5  ~=  1/(1+exp(-x))
+    tanh_approx = np.tanh(0.5 * x_clipped)
+    result_float = 0.5 * tanh_approx + 0.5
+    
+    # Scale to int8 range [0, 255] then shift by zero_point
+    result_int16 = np.round(result_float * 255.0).astype(np.int16) + zero_point
+    
+    # Clip to valid int8 range and convert
+    return np.clip(result_int16, -128, 127).astype(np.int8)
+
+@jit(nopython=True, cache=True)
+def tanh_int8_approx(x, scale=1.0, zero_point=0):
+    """
+    Approximate tanh for integer arithmetic
+    """
+    x_float = x.astype(np.float64) * scale
+    x_clipped = np.clip(x_float, -10.0, 10.0)
+    
+    # tanh approximation: x * (27 + x^2) / (27 + 9*x^2)  [for small x]
+    # Or use: 2*sigmoid(2x) - 1
+    x2 = x_clipped * x_clipped
+    numerator = x_clipped * (27.0 + x2)
+    denominator = 27.0 + 9.0 * x2
+    result_float = numerator / denominator
+    
+    # Scale and shift
+    result_int16 = np.round(result_float * 127.0).astype(np.int16) + zero_point
+    return np.clip(result_int16, -128, 127).astype(np.int8)
+
+@vectorize([int8(int8, int8)], target='parallel')
+def add_int8_saturating(a, b):
+    """
+    Saturating integer addition: prevents overflow
+    Result clamped to int8 range [-128, 127]
+    """
+    # Promote to int16 to prevent overflow during addition
+    result = np.int16(a) + np.int16(b)
+    # Saturate to int8 range
+    if result > 127:
+        return 127
+    elif result < -128:
+        return -128
+    else:
+        return np.int8(result)
+
+@vectorize([int8(int8, int8)], target='parallel') 
+def mul_int8_saturating(a, b):
+    """
+    Saturating integer multiplication
+    """
+    result = np.int32(a) * np.int32(b)
+    if result > 127:
+        return 127
+    elif result < -128:
+        return -128
+    else:
+        return np.int8(result)
+
+def integer_layer_forward_int8(X, W, b=None, activation='relu', 
+                              weight_scale=1.0, input_scale=1.0, 
+                              output_scale=1.0, output_zero_point=0):
+    """
+    Complete integer-only forward pass for a neural network layer
+    
+    Parameters:
+    -----------
+    X : ndarray, shape (..., M, K) int8
+        Input activations (int8)
+    W : ndarray, shape (K, N) int8  
+        Weights (int8)
+    b : ndarray, shape (N,) int32 or None
+        Bias (int32)
+    activation : str or None
+        Activation function ('relu', 'sigmoid', 'tanh', or None)
+    weight_scale : float
+        Scale factor for weights (for quantization)
+    input_scale : float
+        Scale factor for input (for quantization)
+    output_scale : float
+        Scale factor for output requantization
+    output_zero_point : int
+        Zero point for output requantization
+        
+    Returns:
+    --------
+    output : ndarray, shape (..., M, N) int8
+        Output activations after linear transformation and activation
+    """
+    # Handle arbitrary leading dimensions
+    original_shape = X.shape
+    if len(original_shape) >= 3:
+        # Flatten leading dimensions for batch processing
+        M = original_shape[-2]
+        K = original_shape[-1]
+        N = W.shape[1]
+        batch_size = np.prod(original_shape[:-2])
+        
+        X_flat = X.reshape(batch_size, M, K)
+        W_flat = W  # Already (K, N)
+        
+        # Process each batch
+        outputs = []
+        for i in range(batch_size):
+            out, _ = int8_gemm_reference(
+                X_flat[i].astype(np.int8), 
+                W_flat.astype(np.int8), 
+                b.astype(np.int32) if b is not None else None,
+                output_scale,
+                output_zero_point
+            )
+            outputs.append(out)
+        
+        output = np.stack(outputs, axis=0)
+        output = output.reshape(*original_shape[:-2], M, N)
+    else:
+        # Standard 2D case: (M, K) * (K, N) -> (M, N)
+        output, _ = int8_gemm_reference(
+            X.astype(np.int8),
+            W.astype(np.int8),
+            b.astype(np.int32) if b is not None else None,
+            output_scale,
+            output_zero_point
+        )
+    
+    # Apply activation function
+    if activation == 'relu':
+        output = relu_int8(output, output_zero_point)
+    elif activation == 'sigmoid':
+        output = sigmoid_int8_approx(output, output_scale, output_zero_point)
+    elif activation == 'tanh':
+        output = tanh_int8_approx(output, output_scale, output_zero_point)
+    # If activation is None, return raw linear output
+    
+    return output
+
+# ============================================================================
+# INTEGER-ONLY NEURAL NETWORK LAYERS
+# ============================================================================
+
+class IntegerLinear8:
+    """
+    Integer-only linear layer (fully connected) with int8 weights/activations
+    and int32 bias/accumulation
+    """
+    def __init__(self, in_features, out_features, bias=True):
+        self.in_features = in_features
+        self.out_features = out_features
+        
+        # Initialize weights with small random int8 values
+        # Using Xavier/Glorot initialization adapted for int8
+        limit = int(np.sqrt(6.0 / (in_features + out_features)))
+        limit = max(1, limit)  # Ensure at least +/-1
+        self.weight = np.random.randint(-limit, limit+1, 
+                                      size=(out_features, in_features), 
+                                      dtype=np.int8)
+        
+        if bias:
+            # Initialize bias to small int32 values
+            self.bias = np.zeros(out_features, dtype=np.int32)
+        else:
+            self.bias = None
+
+        # Store input for backward pass
+        self.original_shape = None
+        self.batch_shape = None
+        self.in_features = None
+        self.x_flat = None
+        # Gradient accumulators
+        self.dL_dw = None
+        self.dL_db = None
+
+    def forward(self, x, weight_scale=1.0, input_scale=1.0, 
+                output_scale=0.1, output_zero_point=0):
+        """Forward pass: y = x * W^T + b
+
+        Args:
+            x: Input tensor of shape (..., in_features) int8
+            weight_scale: Scale factor for weights
+            input_scale: Scale factor for input
+            output_scale: Scale factor for output requantization
+            output_zero_point: Zero point for output requantization
+
+        Returns:
+            Output tensor of shape (..., out_features) int8
+        """
+        # Handle input shape
+        original_shape = x.shape
+        if len(original_shape) == 0:
+            raise ValueError("Input must be at least 1D for IntegerLinear8")
+        elif len(original_shape) == 1:
+            # 1D input: (in_features,)
+            self.batch_shape = ()
+            self.in_features = original_shape[0]
+            x_flat = x.reshape(1, -1)
+        else:
+            self.batch_shape = original_shape[:-1]
+            self.in_features = original_shape[-1]
+            batch_size = np.prod(self.batch_shape)
+            x_flat = x.reshape(batch_size, self.in_features)
+
+        # Store for backward pass
+        self.original_shape = original_shape
+        self.x_flat = x_flat.astype(np.int8)
+
+        # Linear transformation: x * W^T
+        # Note: Weight matrix is stored as (out_features, in_features)
+        # so we need to transpose it for (in_features, out_features)
+        weight_t = self.weight.T  # Shape: (in_features, out_features)
+
+        # Use integer layer forward
+        output_flat, _ = integer_layer_forward_int8(
+            self.x_flat.astype(np.int8),
+            weight_t.astype(np.int8),
+            self.bias.astype(np.int32) if self.bias is not None else None,
+            activation=None,  # No activation in linear layer
+            weight_scale=weight_scale,
+            input_scale=input_scale,
+            output_scale=output_scale,
+            output_zero_point=output_zero_point
+        )
+
+        # Reshape output to match expected dimensions
+        if len(original_shape) == 1:
+            output = output_flat.reshape(())
+        else:
+            output = output_flat.reshape(*original_shape[:-1], self.out_features)
+
+        return output
+
+    def backward(self, dL_dy):
+        """Backward pass: compute gradients of loss w.r.t. weights, bias, and input.
+
+        Args:
+            dL_dy: Gradient of loss w.r.t. output of this layer (int8, same shape as output)
+
+        Returns:
+            dL_dx: Gradient of loss w.r.t. input of this layer (int8, same shape as input)
+        """
+        # Convert gradient to int32 to prevent overflow in accumulation
+        dL_dy_int32 = dL_dy.astype(np.int32)
+
+        # Reshape dL_dy to match the flattened output shape from forward pass
+        if len(self.original_shape) == 1:
+            dL_dy_flat = dL_dy_int32.reshape(1, -1)
+        else:
+            batch_size = np.prod(self.batch_shape)
+            dL_dy_flat = dL_dy_int32.reshape(batch_size, self.out_features)
+
+        # Gradient for weights: dL_dW = dL_dy^T * x
+        # dL_dy_flat: (batch, out_features), self.x_flat: (batch, in_features)
+        # dL_dw: (out_features, in_features)
+        self.dL_dw = dL_dy_flat.T @ self.x_flat
+
+        # Gradient for bias: dL_db = sum(dL_dy, axis=0)
+        if self.bias is not None:
+            self.dL_db = np.sum(dL_dy_flat, axis=0)  # shape (out_features,)
+        else:
+            self.dL_db = None
+
+        # Gradient for input: dL_dx = dL_dy * W
+        # dL_dy_flat: (batch, out_features), self.weight: (out_features, in_features)
+        # dL_dx_flat: (batch, in_features)
+        weight_int32 = self.weight.astype(np.int32)
+        dL_dx_flat = dL_dy_flat @ weight_int32
+
+        # Reshape dL_dx to original input shape
+        if len(self.original_shape) == 1:
+            dL_dx = dL_dx_flat.reshape(self.original_shape)
+        else:
+            dL_dx = dL_dx_flat.reshape(*self.original_shape)
+
+        # Clip and convert to int8 for passing to previous layer
+        dL_dx_int8 = np.clip(dL_dx, -128, 127).astype(np.int8)
+
+        return dL_dx_int8
+
+    def zero_grad(self):
+        """Reset gradient accumulators."""
+        self.dL_dw = None
+        self.dL_db = None
+
+        # Store input for backward pass
+        self.x = None
+        # Gradient accumulators
+        self.dL_dw = None
+        self.dL_db = None
+    
+    def forward(self, x, weight_scale=1.0, input_scale=1.0, 
+                output_scale=0.1, output_zero_point=0):
+        """
+        Forward pass: y = x * W^T + b
+        
+        Args:
+            x: Input tensor of shape (..., in_features) int8
+            weight_scale: Scale factor for weights
+            input_scale: Scale factor for input
+            output_scale: Scale factor for output requantization
+            output_zero_point: Zero point for output requantization
+            
+        Returns:
+            Output tensor of shape (..., out_features) int8
+        """
+        # Handle input shape
+        original_shape = x.shape
+        if len(original_shape) == 0:
+            x = x.reshape(1)
+        elif len(original_shape) > 2:
+            # Flatten all but last dimension
+            batch_size = np.prod(original_shape[:-1])
+            x = x.reshape(batch_size, original_shape[-1])
+        
+        # Linear transformation: x * W^T
+        # Note: Weight matrix is stored as (out_features, in_features)
+        # so we need to transpose it for (in_features, out_features)
+        weight_t = self.weight.T  # Shape: (in_features, out_features)
+        
+        output = integer_layer_forward_int8(
+            x.astype(np.int8),
+            weight_t.astype(np.int8),
+            self.bias.astype(np.int32) if self.bias is not None else None,
+            activation=None,  # No activation in linear layer
+            weight_scale=weight_scale,
+            input_scale=input_scale,
+            output_scale=output_scale,
+            output_zero_point=output_zero_point
+        )
+        
+        # Reshape output to match expected dimensions
+        if len(original_shape) == 0:
+            output = output.reshape(())
+        elif len(original_shape) > 2:
+            output = output.reshape(*original_shape[:-1], self.out_features)
+            
+        return output
+
+class IntegerEmbedding:\n    """
+    Integer-only embedding layer for discrete inputs (e.g., phoneme indices)
+    """
+    def __init__(self, num_embeddings, embedding_dim):
+        self.num_embeddings = num_embeddings
+        self.embedding_dim = embedding_dim
+        
+        # Initialize embedding table with small int8 values
+        limit = int(np.sqrt(1.0 / num_embeddings))
+        limit = max(1, limit)
+        self.weight = np.random.randint(-limit, limit+1,
+                                      size=(num_embeddings, embedding_dim),
+                                      dtype=np.int8)
+        # For backward pass
+        self.last_indices = None
+        self.dL_dw = None
+    
+    def forward(self, indices):
+        """
+        Forward pass: lookup embeddings for given indices
+        
+        Args:
+            indices: Tensor of dtype int32 or int64 containing indices
+            
+        Returns:
+            Embedded tensor of shape (*indices.shape, embedding_dim) int8
+        """
+        # Flatten indices for lookup
+        original_shape = indices.shape
+        flat_indices = indices.flatten()
+        
+        # Lookup embeddings
+        embedded = self.weight[flat_indices]  # Shape: (*flat_indices.shape, embedding_dim)
+        
+        # Reshape back to original shape + embedding dim
+        output_shape = original_shape + (self.embedding_dim,)
+        return embedded.reshape(output_shape)
+    
+    def backward(self, dL_dy):
+        """Backward pass: compute gradients of loss w.r.t. embedding weight.
+        
+        Args:
+            dL_dy: Gradient of loss w.r.t. output of this layer (int8, same shape as output)
+        
+        Returns:
+            None (since we do not backpropagate to the input indices)
+        """
+        # Convert gradient to int32 to prevent overflow in accumulation
+        dL_dy_int32 = dL_dy.astype(np.int32)
+        # Flatten the gradient and the stored indices
+        dL_dy_flat = dL_dy_int32.reshape(-1, self.embedding_dim)
+        indices_flat = self.last_indices.reshape(-1)
+        # Initialize gradient accumulator if not already
+        if self.dL_dw is None:
+            self.dL_dw = np.zeros_like(self.weight, dtype=np.int32)
+        # Accumulate gradients for each index
+        np.add.at(self.dL_dw, indices_flat, dL_dy_flat)
+        return None
+    
+    def zero_grad(self):
+        """Reset gradient accumulators and stored indices."""
+        self.dL_dw = None
+        self.last_indices = None
+        
+def integer_conv1d_int8(input_tensor, weight_tensor, bias=None, 
+                       stride=1, padding=0, dilation=1,
+                       activation='relu',
+                       weight_scale=1.0, input_scale=1.0,
+                       output_scale=0.1, output_zero_point=0):
+    """
+    Integer-only 1D convolution
+    
+    Args:
+        input_tensor: Shape (batch, in_channels, sequence_length) int8
+        weight_tensor: Shape (out_channels, in_channels, kernel_size) int8
+        bias: Shape (out_channels,) int32 or None
+        stride: Convolution stride
+        padding: Zero-padding added to both sides
+        dilation: Spacing between kernel elements
+        activation: Activation function ('relu', 'sigmoid', 'tanh', or None)
+        weight_scale: Scale factor for weights
+        input_scale: Scale factor for input
+        output_scale: Scale factor for output requantization
+        output_zero_point: Zero point for output requantization
+        
+    Returns:
+        Output tensor of shape (batch, out_channels, out_sequence_length) int8
+    """
+    batch_size, in_channels, seq_len = input_tensor.shape
+    out_channels, in_channels_weight, kernel_size = weight_tensor.shape
+    
+    assert in_channels == in_channels_weight, "Input and weight channels must match"
+    
+    # Calculate output sequence length
+    out_seq_len = int((seq_len + 2 * padding - dilation * (kernel_size - 1) - 1) / stride + 1)
+    
+    # Apply padding if needed
+    if padding > 0:
+        padded_input = np.zeros((batch_size, in_channels, seq_len + 2 * padding), dtype=np.int8)
+        padded_input[:, :, padding:padding + seq_len] = input_tensor
+        input_tensor = padded_input
+    
+    # Initialize output
+    output = np.zeros((batch_size, out_channels, out_seq_len), dtype=np.int32)
+    
+    # Perform convolution
+    for b in range(batch_size):
+        for oc in range(out_channels):
+            for t in range(out_seq_len):
+                start_idx = t * stride
+                end_idx = start_idx + dilation * kernel_size
+                # Extract the slice with dilation
+                if dilation == 1:
+                    input_slice = input_tensor[b, :, start_idx:end_idx]
+                    weight_slice = weight_tensor[oc, :, :]
+                else:
+                    # Handle dilation by sampling with stride
+                    indices = np.arange(start_idx, end_idx, dilation)
+                    if len(indices) < kernel_size:
+                        # Pad if needed
+                        indices = np.pad(indices, (0, kernel_size - len(indices)), 
+                                       mode='constant', constant_values=indices[-1] if len(indices) > 0 else 0)
+                    input_slice = input_tensor[b, :, indices]
+                    weight_slice = weight_tensor[oc, :, :]
+                
+                # Compute dot product
+                conv_val = 0
+                for c in range(in_channels):
+                    for k in range(kernel_size):
+                        conv_val += int(input_slice[c, k]) * int(weight_slice[c, k])
+                
+                output[b, oc, t] = conv_val
+    
+    # Add bias if provided
+    if bias is not None:
+        output += bias.reshape(1, -1, 1)
+    
+    # Requantize to int8
+    output_float = output.astype(np.float64) * output_scale
+    output_float += output_zero_point
+    output_int8 = np.round(output_float).clip(-128, 127).astype(np.int8)
+    
+    # Apply activation function
+    if activation == 'relu':
+        output_int8 = relu_int8(output_int8, output_zero_point)
+    elif activation == 'sigmoid':
+        output_int8 = sigmoid_int8_approx(output_int8, output_scale, output_zero_point)
+    elif activation == 'tanh':
+        output_int8 = tanh_int8_approx(output_int8, output_scale, output_zero_point)
+    
+    return output_int8
+
+def integer_max_pool1d_int8(input_tensor, kernel_size, stride=None, padding=0):
+    """
+    Integer-only 1D max pooling
+    
+    Args:
+        input_tensor: Shape (batch, channels, sequence_length) int8
+        kernel_size: Size of pooling window
+        stride: Stride of pooling window (defaults to kernel_size)
+        padding: Zero-padding added to both sides
+        
+    Returns:
+        Output tensor of shape (batch, channels, out_sequence_length) int8
+    """
+    if stride is None:
+        stride = kernel_size
+    
+    batch_size, channels, seq_len = input_tensor.shape
+    
+    # Apply padding if needed
+    if padding > 0:
+        padded_input = np.full((batch_size, channels, seq_len + 2 * padding), -128, dtype=np.int8)
+        padded_input[:, :, padding:padding + seq_len] = input_tensor
+        input_tensor = padded_input
+    
+    # Calculate output sequence length
+    out_seq_len = int((input_tensor.shape[2] - kernel_size) / stride + 1)
+    
+    # Initialize output
+    output = np.full((batch_size, channels, out_seq_len), -128, dtype=np.int8)
+    
+    # Perform max pooling
+    for b in range(batch_size):
+        for c in range(channels):
+            for t in range(out_seq_len):
+                start_idx = t * stride
+                end_idx = start_idx + kernel_size
+                pool_slice = input_tensor[b, c, start_idx:end_idx]
+                output[b, c, t] = np.max(pool_slice)
+    
+    return output
+
+def integer_avg_pool1d_int8(input_tensor, kernel_size, stride=None, padding=0):
+    """
+    Integer-only 1D average pooling
+    
+    Args:
+        input_tensor: Shape (batch, channels, sequence_length) int8
+        kernel_size: Size of pooling window
+        stride: Stride of pooling window (defaults to kernel_size)
+        padding: Zero-padding added to both sides
+        
+    Returns:
+        Output tensor of shape (batch, channels, out_sequence_length) int8
+    """
+    if stride is None:
+        stride = kernel_size
+    
+    batch_size, channels, seq_len = input_tensor.shape
+    
+    # Apply padding if needed
+    if padding > 0:
+        padded_input = np.zeros((batch_size, channels, seq_len + 2 * padding), dtype=np.int8)
+        padded_input[:, :, padding:padding + seq_len] = input_tensor
+        input_tensor = padded_input
+    
+    # Calculate output sequence length
+    out_seq_len = int((input_tensor.shape[2] - kernel_size) / stride + 1)
+    
+    # Initialize output accumulator in int32 to prevent overflow
+    output_accum = np.zeros((batch_size, channels, out_seq_len), dtype=np.int32)
+    
+    # Perform sum pooling
+    for b in range(batch_size):
+        for c in range(channels):
+            for t in range(out_seq_len):
+                start_idx = t * stride
+                end_idx = start_idx + kernel_size
+                pool_slice = input_tensor[b, c, start_idx:end_idx]
+                # Sum in int32 to prevent overflow
+                output_accum[b, c, t] = np.sum(pool_slice.astype(np.int32))
+    
+    # Average and requantize to int8
+    output_float = output_accum.astype(np.float64) / kernel_size
+    output_int8 = np.round(output_float).clip(-128, 127).astype(np.int8)
+    
+    return output_int8
+
+# ============================================================================
+# INTEGER BATCH NORMALIZATION (SIMPLIFIED)
+# ============================================================================
+
+class IntegerBatchNorm1d:
+    """
+    Simplified integer-only batch normalization
+    Uses running statistics and integer approximations
+    Supports both 2D (batch, features) and 3D (batch, seq, features) input
+    """
+    def __init__(self, num_features, momentum=0.1, epsilon=1e-5):
+        self.num_features = num_features
+        self.momentum = momentum
+        self.epsilon = epsilon
+        
+        # Running statistics (stored as float for accuracy, but we'll quantize for use)
+        self.running_mean = np.zeros(num_features, dtype=np.float64)
+        self.running_var = np.ones(num_features, dtype=np.float64)
+        
+        # Learnable parameters (int8 scale and shift)
+        self.weight = np.ones(num_features, dtype=np.int8)  # gamma
+        self.bias = np.zeros(num_features, dtype=np.int8)   # beta
+        
+        self.training = True
+    
+    def forward(self, x):
+        """
+        Forward pass: y = gamma * (x - mean) / sqrt(var + epsilon) + beta
+        
+        Args:
+            x: Input tensor of shape (..., num_features) int8
+                Can be 2D: (batch, features)
+                Can be 3D: (batch, seq, features)
+                
+        Returns:
+            Normalized tensor of same shape int8
+        """
+        original_shape = x.shape
+        if len(original_shape) == 0:
+            x = x.reshape(1, -1)
+        elif len(original_shape) > 3:
+            # Flatten all but last dimension
+            batch_size = np.prod(original_shape[:-1])
+            x = x.reshape(batch_size, original_shape[-1])
+        
+        # Now x is either 2D or 3D
+        if len(x.shape) == 2:
+            # (batch, features)
+            batch_size, num_features = x.shape
+            assert num_features == self.num_features, f"Feature size mismatch: expected {self.num_features}, got {num_features}"
+            
+            if self.training and batch_size > 0:
+                # Compute batch statistics
+                x_float = x.astype(np.float64)
+                batch_mean = np.mean(x_float, axis=0)
+                batch_var = np.var(x_float, axis=0)
+                
+                # Update running statistics
+                self.running_mean = (1 - self.momentum) * self.running_mean + self.momentum * batch_mean
+                self.running_var = (1 - self.momentum) * self.running_var + self.momentum * batch_var
+                
+                # Use batch statistics for normalization
+                mean = batch_mean
+                var = batch_var
+            else:
+                # Use running statistics
+                mean = self.running_mean
+                var = self.running_var
+            
+            # Normalize: (x - mean) / sqrt(var + epsilon)
+            x_centered = x.astype(np.float64) - mean
+            std_inv = 1.0 / np.sqrt(var + self.epsilon)
+            normalized = x_centered * std_inv
+            
+            # Scale and shift: gamma * normalized + beta
+            # Quantize gamma and beta appropriately for int8 output
+            scaled = normalized * self.weight.astype(np.float64)
+            shifted = scaled + self.bias.astype(np.float64)
+            
+            # Clip and convert to int8
+            output = np.clip(np.round(shifted), -128, 127).astype(np.int8)
+            
+        elif len(x.shape) == 3:
+            # (batch, seq_len, features)
+            batch_size, seq_len, num_features = x.shape
+            assert num_features == self.num_features, f"Feature size mismatch: expected {self.num_features}, got {num_features}"
+            
+            # Merge batch and seq_len dimensions for statistics
+            x_merged = x.reshape(-1, num_features)  # (batch * seq_len, features)
+            merged_size = x_merged.shape[0]
+            
+            if self.training and merged_size > 0:
+                # Compute batch statistics over the merged dimension
+                x_float = x_merged.astype(np.float64)
+                batch_mean = np.mean(x_float, axis=0)
+                batch_var = np.var(x_float, axis=0)
+                
+                # Update running statistics
+                self.running_mean = (1 - self.momentum) * self.running_mean + self.momentum * batch_mean
+                self.running_var = (1 - self.momentum) * self.running_var + self.momentum * batch_var
+                
+                # Use batch statistics for normalization
+                mean = batch_mean
+                var = batch_var
+            else:
+                # Use running statistics
+                mean = self.running_mean
+                var = self.running_var
+            
+            # Normalize: (x - mean) / sqrt(var + epsilon)
+            x_centered = x.astype(np.float64) - mean
+            std_inv = 1.0 / np.sqrt(var + self.epsilon)
+            normalized = x_centered * std_inv
+            
+            # Scale and shift: gamma * normalized + beta
+            scaled = normalized * self.weight.astype(np.float64)
+            shifted = scaled + self.bias.astype(np.float64)
+            
+            # Clip and convert to int8
+            output = np.clip(np.round(shifted), -128, 127).astype(np.int8)
+            
+        else:
+            raise ValueError(f"Unsupported input shape for batch norm: {x.shape}. Expected 2D or 3D.")
+        
+        # Reshape back to original dimensions
+        if len(original_shape) == 0:
+            output = output.reshape(())
+        elif len(original_shape) > 3:
+            output = output.reshape(*original_shape)
+        # For 2D and 3D, the shape is already correct after processing
+            
+        return output
+    
+    def train(self):
+        self.training = True
+    
+    def eval(self):
+        self.training = False
+
+# ============================================================================
+# INTEGER LAYER HELPERS AND FACTORY FUNCTIONS
+# ============================================================================
+
+def create_integer_linear(in_features, out_features, bias=True):
+    """Factory function for creating integer linear layer"""
+    return IntegerLinear8(in_features, out_features, bias)
+
+def create_integer_embedding(num_embeddings, embedding_dim):
+    """Factory function for creating integer embedding layer"""
+    return IntegerEmbedding(num_embeddings, embedding_dim)
+
+def integer_relu_int8(x, zero_point=0):
+    """Functional interface for integer ReLU"""
+    return relu_int8(x, zero_point)
+
+def integer_sigmoid_int8(x, scale=1.0, zero_point=0):
+    """Functional interface for integer sigmoid approximation"""
+    return sigmoid_int8_approx(x, scale, zero_point)
+
+def integer_tanh_int8(x, scale=1.0, zero_point=0):
+    """Functional interface for integer tanh approximation"""
+    return tanh_int8_approx(x, scale, zero_point)
+
+def profile_integer_layers():
+    """Profile the integer layers for performance characteristics"""
+    print("Integer Layers Profile for AMD FX-4300")
+    print("=" * 40)
+    print(f"CPU Features - SSE4.1: {has_sse4_1()}, SSE4.2: {has_sse4_2()}")
+    print(f"                 AVX: {has_avx()}, FMA4: {has_fma4()}")
+    print(f"                 BMI1: {has_bmi1()}, POPCNT: {has_popcnt()}")
+    print()
+    
+    # Test linear layer
+    print("Testing IntegerLinear8...")
+    linear = IntegerLinear8(128, 256)
+    x = np.random.randint(-50, 50, size=(32, 128), dtype=np.int8)
+    start_time = np.datetime64('now')
+    y = linear.forward(x, output_scale=0.1)
+    end_time = np.datetime64('now')
+    print(f"  Input shape: {x.shape} -> Output shape: {y.shape}")
+    print(f"  Output range: [{y.min()}, {y.max()}]")
+    print()
+    
+    # Test embedding layer
+    print("Testing IntegerEmbedding...")
+    embedding = IntegerEmbedding(1000, 128)
+    indices = np.random.randint(0, 1000, size=(16, 10), dtype=np.int32)
+    embedded = embedding.forward(indices)
+    print(f"  Indices shape: {indices.shape} -> Embedded shape: {embedded.shape}")
+    print(f"  Embedded range: [{embedded.min()}, {embedded.max()}]")
+    print()
+    
+    # Test Conv1d
+    print("Testing integer_conv1d_int8...")
+    conv_input = np.random.randint(-20, 20, size=(8, 64, 100), dtype=np.int8)
+    conv_weight = np.random.randint(-5, 5, size=(32, 64, 3), dtype=np.int8)
+    conv_output = integer_conv1d_int8(conv_input, conv_weight, 
+                                    activation='relu', output_scale=0.1)
+    print(f"  Input shape: {conv_input.shape}")
+    print(f"  Weight shape: {conv_weight.shape}")
+    print(f"  Output shape: {conv_output.shape}")
+    print(f"  Output range: [{conv_output.min()}, {conv_output.max()}]")
+    print()
+    
+    print("Integer layers ready for STT model construction!")
+
+def profile_operation_sizes():
+    """
+    Profile different matrix sizes to find optimal block sizes for FX-4300 cache
+    L1d cache: 64 KiB per core
+    L2 cache: 4 MiB per module (2 cores share)
+    L3 cache: 4 MiB shared
+    """
+    # For AMD FX-4300 Piledriver:
+    # L1 data cache: 64 KB
+    # L2 cache: 2 MB per core pair (4 MB total)
+    # L3 cache: 4 MB shared
+    
+    # Optimal block sizes for int8 GEMM:
+    # Assuming we want to keep working set in L1 cache (~64 KB)
+    # For C = A*B, we need space for A_block, B_block, C_block
+    # If we use square blocks of size B:
+    # Memory needed: B*B (A) + B*B (B) + B*B (C) = 3*B^2 bytes
+    # For int8: 3*B^2 <= 64*1024
+    # B^2 <= 64*1024/3 ≈ 21845
+    # B <= sqrt(21845) ≈ 147
+    
+    # But we also want to leverage registers and pipelining
+    # Common practice: use multiples of vector width
+    # SSE: 128-bit = 16 bytes = 16 int8 elements
+    # AVX: 256-bit = 32 bytes = 32 int8 elements (but we don't have AVX2 for int)
+    
+    # For SSE4.1 integer ops: 128-bit registers = 16 int8 elements
+    # Good block sizes: multiples of 16 that fit in cache
+    
+    suggested_block_sizes = [32, 48, 64, 96, 128]
+    print(f"Suggested block sizes for int8 GEMM on AMD FX-4300: {suggested_block_sizes}")
+    print(f"Based on: SSE4.1 (128-bit), L1 cache 64KB, no AVX2 for integers")
+    
+    return suggested_block_sizes
+
+if __name__ == "__main__":
+    # Demonstration and testing of all components
+    print("CPU Integer Operations Module - AMD FX-4300 Optimized")
+    print("=" * 55)
+    print(f"CPU Flags: {sorted(CPU_FLAGS)}")
+    print(f"SSE4.1: {has_sse4_1()}")
+    print(f"SSE4.2: {has_sse4_2()}")
+    print(f"AVX: {has_avx()}")
+    print(f"FMA4 (AMD): {has_fma4()}")
+    print(f"FMA3 (Intel): {has_fma3()}")
+    print(f"BMI1: {has_bmi1()}")
+    print(f"POPCNT: {has_popcnt()}")
+    print(f"LZCNT: {has_lzcnt()}")
+    print()
+    
+    # Test basic operations
+    print("Testing basic int8 operations...")
+    A = np.random.randint(-10, 10, size=(4, 5), dtype=np.int8)
+    B = np.random.randint(-10, 10, size=(5, 3), dtype=np.int8)
+    bias = np.random.randint(-50, 50, size=(3,), dtype=np.int32)
+    
+    C_int8, C_accum = int8_gemm_reference(A, B, bias, scale_output=0.1, zero_point=0)
+    print(f"Input A shape: {A.shape}, dtype: {A.dtype}")
+    print(f"Input B shape: {B.shape}, dtype: {B.dtype}")
+    print(f"Output C_int8 shape: {C_int8.shape}, dtype: {C_int8.dtype}")
+    print(f"Output C_accum shape: {C_accum.shape}, dtype: {C_accum.dtype}")
+    print(f"C_int8 range: [{C_int8.min()}, {C_int8.max()}]")
+    print(f"C_accum range: [{C_accum.min()}, {C_accum.max()}]")
+    print()
+    
+    # Test activation functions
+    test_vals = np.array([-2, -1, 0, 1, 2], dtype=np.int8)
+    print("Testing activation functions:")
+    print(f"Input: {test_vals}")
+    print(f"ReLU:  {relu_int8(test_vals)}")
+    print(f"Sigmoid (approx): {sigmoid_int8_approx(test_vals)}")
+    print(f"Tanh (approx):   {tanh_int8_approx(test_vals)}")
+    print()
+    
+    # Test integer layers
+    profile_integer_layers()
+    
+    # Profile suggested block sizes
+    profile_operation_sizes()
+    
+    print("\nModule ready for integer-only STT training!")

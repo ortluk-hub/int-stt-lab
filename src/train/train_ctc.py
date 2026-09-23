@@ -350,7 +350,7 @@ def main():
     p.add_argument("--branch-shift", type=int, default=0,
                    help="scale residual branch by 2^-k before the add (0 = off)")
     p.add_argument("--stop-on-head-collapse", action="store_true",
-                   help="early stop when head top1-top2 ties on >=99% of frames")
+                   help="early stop when head top1-top2 ties on >=99%% of frames")
     p.add_argument("--resume", action="store_true")
     run_training(p.parse_args())
 

@@ -128,7 +128,7 @@ def weight_quant(input: torch.Tensor) -> Tuple[torch.Tensor, int]:
 def float_to_int8(input: torch.Tensor) -> Tuple[torch.Tensor, int]:
     """Convert float tensor to int8 with exponent."""
     input_range = torch.max(torch.abs(input))
-    input_bitwidth = torch.ceil(torch.log2(input_range.clamp_min(1)))
+    input_bitwidth = torch.ceil(torch.log2(input_range))
     act_exp = int(input_bitwidth.item()) - BITWIDTH
     norm_val = input * (2 ** (BITWIDTH - int(input_bitwidth.item())))
     round_val = torch.round(norm_val)
