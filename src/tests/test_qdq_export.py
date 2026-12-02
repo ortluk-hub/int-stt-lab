@@ -5,6 +5,7 @@ Run either with pytest or directly: ``python src/tests/test_qdq_export.py``.
 
 from __future__ import annotations
 
+import json
 import pathlib
 import sys
 import tempfile
@@ -75,6 +76,31 @@ def test_enable_qat_replaces_the_projection() -> None:
     assert head.scheme.weight_bits == 16, "head override to 16-bit was not applied"
     assert head.w_quant.qmax == 32767, head.w_quant.qmax
     qat.assert_qat_live(model)
+
+
+def test_shipped_configs_load() -> None:
+    """The files in src/configs are what training reads, not the dicts above."""
+    configs = pathlib.Path(__file__).resolve().parents[1] / "configs"
+    for name in ("pretrain.json", "finetune.json"):
+        config = json.loads((configs / name).read_text(encoding="utf-8"))
+        plan = qat.build_qat_plan(config["qat"])
+        assert isinstance(plan["default"], qat.QScheme), name
+
+    finetune = json.loads((configs / "finetune.json").read_text(encoding="utf-8"))
+    plan = qat.build_qat_plan(finetune["qat"])
+    assert plan["overrides"]["head"].weight_bits == 16, plan["overrides"]
+
+    model = model_module.build_model(finetune["model"], text.VOCAB_SIZE)
+    replaced = qat.enable_qat(model, plan)
+    assert replaced == ["encoder.0.conv", "encoder.1.conv", "head"], replaced
+
+
+def test_unknown_quant_key_is_rejected() -> None:
+    try:
+        qat.build_qat_plan({"default": {"weight_bits": 8, "weight_bitz": 8}})
+    except ValueError:
+        return
+    raise AssertionError("build_qat_plan silently accepted a misspelled key")
 
 
 def test_replay_ratio_is_honoured() -> None:

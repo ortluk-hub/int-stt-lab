@@ -19,7 +19,7 @@ actually enabled during fine-tuning" a checkable fact rather than an intention.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 import torch
 import torch.nn as nn
@@ -209,6 +209,24 @@ def _set_module(root: nn.Module, path: str, replacement: nn.Module) -> None:
     setattr(parent, leaf, replacement)
 
 
+def _scheme(spec: dict) -> QScheme:
+    """Build a scheme from a config block, ignoring prose annotations.
+
+    Configs carry ``comment`` keys next to the numbers so the reasoning travels
+    with the setting.  Those are documentation, not fields, so they are dropped
+    -- but any other unknown key is a typo that would otherwise be silently
+    ignored, which is why it still raises.
+    """
+    allowed = {field.name for field in fields(QScheme)}
+    unknown = {key for key in spec if key not in allowed and key != "comment"}
+    if unknown:
+        raise ValueError(
+            f"unknown quantisation key(s) {sorted(unknown)} in {sorted(spec)}; "
+            f"accepted: {sorted(allowed)}"
+        )
+    return QScheme(**{key: value for key, value in spec.items() if key in allowed})
+
+
 def build_qat_plan(qat_cfg: dict) -> dict:
     """Turn the ``qat`` block of a config into {default, overrides} schemes.
 
@@ -216,8 +234,8 @@ def build_qat_plan(qat_cfg: dict) -> dict:
     layer can be promoted to 16-bit without touching code, e.g.
     ``{"head": {"weight_bits": 16, "act_bits": 16}}``.
     """
-    default = QScheme(**qat_cfg.get("default", {}))
-    overrides = {name: QScheme(**spec) for name, spec in qat_cfg.get("overrides", {}).items()}
+    default = _scheme(qat_cfg.get("default", {}))
+    overrides = {name: _scheme(spec) for name, spec in qat_cfg.get("overrides", {}).items()}
     return {"default": default, "overrides": overrides}
 
 
