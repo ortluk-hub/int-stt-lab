@@ -1,0 +1,23 @@
+{
+  "stage": "pretrain",
+  "model": {
+    "n_mels": 40,
+    "vocab_size": 40,
+    "channels": [128, 160],
+    "gru_hidden": 128,
+    "gru_layers": 1,
+    "dropout": 0.1,
+    "kernel": 5
+  },
+  "text": {
+    "targets": "spoken"
+  },
+  "qat": {
+    "enabled": false,
+    "comment": "Pretrain runs in fp32. Quantisation enters at fine-tune start so the observers see the deployed domain as well as replay."
+  },
+  "notes": [
+    "vocab_size 40 is the frozen vocabulary in stt/text.py; build_model refuses a mismatch.",
+    "n_mels 40 keeps the front-end cheap on HTP; the front-end is not part of the quantised graph yet."
+  ]
+}

@@ -1,0 +1,52 @@
+{
+  "stage": "finetune",
+  "model": {
+    "n_mels": 40,
+    "vocab_size": 40,
+    "channels": [128, 160],
+    "gru_hidden": 128,
+    "gru_layers": 1,
+    "dropout": 0.1,
+    "kernel": 5
+  },
+  "text": {
+    "targets": "spoken"
+  },
+  "qat": {
+    "enabled": true,
+    "default": {
+      "weight_bits": 8,
+      "act_bits": 8,
+      "weight_symmetric": true,
+      "act_symmetric": false,
+      "weight_per_channel": true,
+      "act_per_channel": false
+    },
+    "overrides": {
+      "head": {
+        "weight_bits": 16,
+        "act_bits": 16,
+        "weight_symmetric": true,
+        "act_symmetric": false,
+        "weight_per_channel": true,
+        "act_per_channel": false,
+        "comment": "The output projection carries the per-class logits, so it stays 16-bit until WER proves int8 is free."
+      }
+    },
+    "assert_live": true
+  },
+  "replay": {
+    "ratio": 0.2,
+    "source": "data/pretrain_replay",
+    "comment": "A narrow fine-tune recalibrates poorly; replay both widens the observer signal and limits forgetting."
+  },
+  "augment": {
+    "noise_beds": "data/noise/car",
+    "rir": "data/rir",
+    "snr_db": [5, 20],
+    "p_noise": 0.7,
+    "p_rir": 0.4,
+    "stage": "waveform",
+    "comment": "Waveform, before the mel front-end: convolving reverb onto a spectrogram is meaningless. This is why the fine-tune set caches PCM while pretrain caches log-mels."
+  }
+}

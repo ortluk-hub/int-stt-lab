@@ -1,0 +1,6 @@
+# Runtime and export dependencies. Keep in step with the pipeline that produced
+# the shipped model; a silent torch upgrade can change ONNX exporter behaviour.
+torch>=2.2
+numpy>=1.26
+onnx>=1.16
+onnxruntime>=1.18
