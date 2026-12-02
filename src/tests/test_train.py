@@ -1,0 +1,260 @@
+"""Window arithmetic, splits and a real training run on synthetic caches.
+
+The point of the smoke test is that the loop has executed: an unexecuted
+"trainer" that imports cleanly proves nothing about the CTC shapes, the padded
+window lengths or the checkpoint format the fine-tune has to read.
+
+Run either with pytest or directly: ``python src/tests/test_train.py``.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+import tempfile
+
+import numpy as np
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+from stt import data, shape, text
+from stt import train as trainer
+
+N_MELS = 8
+FRAMES = 40
+CHANNELS = (8,)
+KERNEL = 3
+
+TEXTS = ["play", "stop", "next", "back", "mute", "louder", "pause", "again"]
+
+MODEL_CFG = {
+    "n_mels": N_MELS,
+    "vocab_size": text.VOCAB_SIZE,
+    "channels": list(CHANNELS),
+    "gru_hidden": 0,
+    "dropout": 0.0,
+    "kernel": KERNEL,
+}
+
+QAT_CFG = {
+    "enabled": True,
+    "default": {"weight_bits": 8, "act_bits": 8},
+    "assert_live": True,
+}
+
+TRAIN_CFG = {
+    "batch_size": 2,
+    "epochs": 2,
+    "peak_lr": 1e-2,
+    "warmup_steps": 1,
+    "weight_decay": 0.0,
+    "grad_clip": 5.0,
+    "val_fraction": 0.34,
+    "seed": 0,
+}
+
+
+def _manifest(
+    directory: pathlib.Path, rows: int, speakers: int, name: str = "manifest.jsonl"
+) -> pathlib.Path:
+    """Write a manifest plus the feature files it points at."""
+    path = directory / name
+    with path.open("w", encoding="utf-8") as handle:
+        for index in range(rows):
+            frames = 32 + (index % 3) * 16
+            features = directory / f"{path.stem}_{index}.npy"
+            generator = np.random.RandomState(index)
+            np.save(features, generator.randn(frames, N_MELS).astype(np.float32))
+            handle.write(
+                json.dumps(
+                    {
+                        "id": f"{path.stem}-{index}",
+                        "speaker": f"speaker-{index % speakers}",
+                        "text": TEXTS[index % len(TEXTS)],
+                        "features": features.name,
+                        "seconds": round(frames * shape.HOP_SECONDS, 2),
+                    }
+                )
+                + "\n"
+            )
+    return path
+
+
+def test_window_matches_the_encoder_arithmetic() -> None:
+    """500 frames is 5 s at a 10 ms hop, and two stride-2 blocks make it 125 steps."""
+    assert shape.ctc_steps(500) == 125, shape.ctc_steps(500)
+    assert shape.Window.from_seconds(5.0).frames == 500
+    assert shape.Window.from_seconds(5.0).seconds == 5.0
+    assert shape.input_steps([500, 250], blocks=1, kernel=5) == [250, 125]
+    for frames in (40, 500, 501):
+        assert shape.ctc_steps(frames) >= 1
+
+
+def test_fit_window_pads_with_the_quietest_frame() -> None:
+    array = np.full((10, N_MELS), 5.0, dtype=np.float32)
+    array[4] = -2.0
+    window, valid = data.fit_window(array, 24)
+    assert window.shape == (24, N_MELS), window.shape
+    assert valid == 10, valid
+    assert np.allclose(window[10:], -2.0), window[10:].max()
+
+
+def test_fit_window_crops_without_changing_the_length() -> None:
+    array = np.arange(60 * N_MELS, dtype=np.float32).reshape(60, N_MELS)
+    window, valid = data.fit_window(array, 24, np.random.default_rng(0))
+    assert window.shape == (24, N_MELS)
+    assert valid == 24
+
+
+def test_speaker_split_never_shares_a_voice() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        examples = data.read_manifest(_manifest(pathlib.Path(folder), rows=12, speakers=4))
+    split = data.speaker_split(examples, 0.5, seed=0)
+    assert split["train"] and split["val"], "one side of the split is empty"
+    assert not ({e.speaker for e in split["train"]} & {e.speaker for e in split["val"]})
+
+
+def test_single_speaker_corpus_can_still_split_by_clip() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        examples = data.read_manifest(_manifest(pathlib.Path(folder), rows=9, speakers=1))
+        try:
+            data.speaker_split(examples, 0.34, seed=0)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("speaker split accepted a one-speaker corpus")
+        split = data.split_examples(examples, 0.34, seed=0, by="clip")
+    assert split["train"] and split["val"]
+
+
+def test_learning_rate_warms_up_then_decays() -> None:
+    peak = 1e-3
+    assert trainer.learning_rate(0, 1000, 100, peak) < trainer.learning_rate(99, 1000, 100, peak)
+    assert trainer.learning_rate(100, 1000, 100, peak) > trainer.learning_rate(999, 1000, 100, peak)
+    assert trainer.learning_rate(9999, 1000, 0, peak) == 0.05 * peak
+
+
+def test_cer_counts_character_edits() -> None:
+    assert trainer.cer("main street", "main street") == 0.0
+    assert abs(trainer.cer("main streat", "main street") - 1 / 11) < 1e-12
+    assert trainer.cer("", "") == 0.0
+
+
+def test_finetune_stage_trains_and_finalises() -> None:
+    """A full QAT epoch with replay, then the int-weight artefacts."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        manifest = _manifest(root, rows=12, speakers=3)
+        replay_manifest = _manifest(root, rows=6, speakers=2, name="replay.jsonl")
+        out = root / "run"
+
+        cfg = {
+            "stage": "finetune",
+            "model": MODEL_CFG,
+            "shape": {"frames": FRAMES, "batch": 1},
+            "qat": QAT_CFG,
+            "replay": {"ratio": 0.25, "source": replay_manifest},
+            "train": TRAIN_CFG,
+        }
+        summary = trainer.train(cfg, manifest, out, device="cpu")
+
+        assert summary["quantised"] is True
+        assert summary["window"]["ctc_steps"] == shape.ctc_steps(
+            FRAMES, blocks=len(CHANNELS), kernel=KERNEL
+        )
+        assert summary["val_split"] == "speaker"
+        assert len(summary["history"]) == 2, summary["history"]
+        assert all(record["train_loss"] > 0 for record in summary["history"])
+
+        for name in ("last.pt", "best.pt", "final_int.pt", "qparams.json", "summary.json"):
+            assert (out / name).exists(), name
+
+        qparams = json.loads((out / "qparams.json").read_text(encoding="utf-8"))
+        assert qparams["vocab_size"] == text.VOCAB_SIZE
+        assert "head" in qparams["modules"], sorted(qparams["modules"])
+        assert "encoder.0.conv" in qparams["modules"], sorted(qparams["modules"])
+        assert summary["finalised"]["quantised_modules"] == len(qparams["modules"])
+
+
+def test_pretrain_checkpoint_resumes_into_the_qat_model() -> None:
+    """Stage two starts from stage one's checkpoint; the buffers must not block it."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        manifest = _manifest(root, rows=12, speakers=3)
+
+        pretrain_cfg = {
+            "stage": "pretrain",
+            "model": MODEL_CFG,
+            "shape": {"frames": FRAMES, "batch": 1},
+            "qat": {"enabled": False},
+            "train": {**TRAIN_CFG, "epochs": 1},
+        }
+        trainer.train(pretrain_cfg, manifest, root / "pretrain", device="cpu")
+        assert not (root / "pretrain" / "qparams.json").exists(), "fp32 stage wrote encodings"
+
+        finetune_cfg = {
+            "stage": "finetune",
+            "model": MODEL_CFG,
+            "shape": {"frames": FRAMES, "batch": 1},
+            "qat": QAT_CFG,
+            "train": {**TRAIN_CFG, "epochs": 2},
+        }
+        summary = trainer.train(
+            finetune_cfg,
+            manifest,
+            root / "finetune",
+            device="cpu",
+            resume=str(root / "pretrain" / "last.pt"),
+        )
+
+    assert [record["epoch"] for record in summary["history"]] == [1], summary["history"]
+    assert summary["quantised"] is True
+
+
+def test_checkpoint_from_another_vocabulary_is_refused() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        manifest = _manifest(root, rows=6, speakers=2)
+        cfg = {
+            "stage": "pretrain",
+            "model": MODEL_CFG,
+            "shape": {"frames": FRAMES, "batch": 1},
+            "qat": {"enabled": False},
+            "train": {**TRAIN_CFG, "epochs": 1},
+        }
+        trainer.train(cfg, manifest, root / "run", device="cpu")
+
+        import torch
+
+        payload = torch.load(root / "run" / "last.pt", map_location="cpu")
+        payload["vocab_fingerprint"] = "not-the-same"
+        torch.save(payload, root / "run" / "forged.pt")
+
+        import torch.nn as nn
+
+        model = nn.Linear(1, 1)
+        try:
+            trainer._load_checkpoint(model, str(root / "run" / "forged.pt"), torch.device("cpu"))
+        except ValueError:
+            return
+    raise AssertionError("a checkpoint from a different vocabulary was accepted")
+
+
+def main() -> int:
+    failures = 0
+    for name, function in sorted(globals().items()):
+        if name.startswith("test_") and callable(function):
+            try:
+                function()
+            except Exception as error:  # noqa: BLE001 - test runner
+                failures += 1
+                print(f"FAIL {name}: {type(error).__name__}: {error}")
+            else:
+                print(f"ok   {name}")
+    print(f"\n{'FAILED' if failures else 'PASSED'}: {failures} failure(s)")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

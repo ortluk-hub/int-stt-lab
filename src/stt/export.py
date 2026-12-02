@@ -73,7 +73,15 @@ def needs_overrides(spec: dict) -> bool:
     return bool(activation) and activation.get("bits", 0) > IN_GRAPH_MAX_BITS
 
 
-def export_float_onnx(model, path: str, n_mels: int, frames: int = 64, opset: int = 13) -> str:
+def export_float_onnx(
+    model,
+    path: str,
+    n_mels: int,
+    frames: int = 500,
+    opset: int = 13,
+    batch: int = 1,
+    static: bool = False,
+) -> str:
     """Export the (already converted) model as a plain float graph.
 
     ``dynamo`` is passed only if this torch build knows the argument, and is
@@ -82,23 +90,27 @@ def export_float_onnx(model, path: str, n_mels: int, frames: int = 64, opset: in
     opset 20; opset 13 is deliberate, because it is what the QNN converter is
     documented to accept together with 8-bit QDQ.
 
-    Batch and time are dynamic: utterances have to vary in length, and a graph
-    baked at batch 1 silently rejects the batch the training loop feeds it.
+    ``static=False`` keeps batch and time dynamic, which is what training and
+    evaluation need: a graph baked at batch 1 silently rejects the batch the loop
+    feeds it.  ``static=True`` pins ``batch`` and ``frames`` because the HTP
+    context binary is static -- the shape has to be decided before conversion, not
+    left for the runtime to guess.  See ``stt.shape`` for the numbers.
     """
     import torch
 
     model.eval()
-    dummy = torch.zeros(1, frames, n_mels)
+    dummy = torch.zeros(batch, frames, n_mels)
     kwargs: dict[str, Any] = {
         "opset_version": opset,
         "input_names": ["features"],
         "output_names": ["logits"],
         "do_constant_folding": True,
-        "dynamic_axes": {
+    }
+    if not static:
+        kwargs["dynamic_axes"] = {
             "features": {0: "batch", 1: "time"},
             "logits": {0: "batch", 1: "time"},
-        },
-    }
+        }
     if "dynamo" in inspect.signature(torch.onnx.export).parameters:
         kwargs["dynamo"] = False
     with torch.no_grad():

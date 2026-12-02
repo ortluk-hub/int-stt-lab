@@ -103,6 +103,34 @@ def test_unknown_quant_key_is_rejected() -> None:
     raise AssertionError("build_qat_plan silently accepted a misspelled key")
 
 
+def test_static_export_pins_the_deployment_shape() -> None:
+    """The converter gets one fixed shape; the training graph stays dynamic.
+
+    HTP binaries cannot take a symbolic batch or time, so if this path ever
+    regresses the failure shows up as a conversion error on the user's machine
+    rather than here.
+    """
+    import onnxruntime as ort
+
+    model = _tiny_model()
+    frames = 40
+    with tempfile.TemporaryDirectory() as folder:
+        path = str(pathlib.Path(folder) / "static.onnx")
+        export.export_float_onnx(
+            model, path, n_mels=MODEL_CFG["n_mels"], frames=frames, batch=1, static=True
+        )
+        session = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+        assert session.get_inputs()[0].shape == [1, frames, MODEL_CFG["n_mels"]], (
+            session.get_inputs()[0].shape
+        )
+        output_shape = session.get_outputs()[0].shape
+        assert output_shape[0] == 1 and output_shape[2] == text.VOCAB_SIZE, output_shape
+        result = session.run(
+            None, {"features": np.zeros((1, frames, MODEL_CFG["n_mels"]), dtype=np.float32)}
+        )[0]
+        assert list(result.shape) == output_shape, (result.shape, output_shape)
+
+
 def test_replay_ratio_is_honoured() -> None:
     mixed = list(replay.mix_replay(range(10), ["r0", "r1"], 0.2))
     assert len(mixed) == 12, mixed

@@ -12,6 +12,21 @@
   "text": {
     "targets": "spoken"
   },
+  "shape": {
+    "frames": 500,
+    "batch": 1
+  },
+  "train": {
+    "batch_size": 16,
+    "epochs": 15,
+    "peak_lr": 0.0001,
+    "warmup_steps": 200,
+    "weight_decay": 0.01,
+    "grad_clip": 5.0,
+    "val_fraction": 0.1,
+    "val_split": "clip",
+    "seed": 0
+  },
   "qat": {
     "enabled": true,
     "default": {
@@ -48,5 +63,9 @@
     "p_rir": 0.4,
     "stage": "waveform",
     "comment": "Waveform, before the mel front-end: convolving reverb onto a spectrogram is meaningless. This is why the fine-tune set caches PCM while pretrain caches log-mels."
-  }
+  },
+  "notes": [
+    "train.val_split is clip, not speaker: the fine-tune corpus is one person in one car, so a speaker-disjoint split is impossible. The validation CER therefore includes some same-speaker memorisation; the summary records the choice rather than hiding it.",
+    "shape is identical to pretrain on purpose. A different window here would mean the fine-tune saw a different acoustic context from the pretrain, and the head would be the only layer that agreed with the deployment binary."
+  ]
 }
