@@ -11,4 +11,14 @@ Only the fine-tuned, QAT-converted graph is exported to QDQ ONNX for the
 QAIRT converter.
 """
 
-__all__ = ["text", "shape", "data", "model", "qat", "export", "replay", "train"]
+__all__ = [
+    "text",
+    "shape",
+    "data",
+    "preprocess",
+    "model",
+    "qat",
+    "export",
+    "replay",
+    "train",
+]
