@@ -19,7 +19,10 @@ The front-end is plain numpy on purpose: it is the same arithmetic the on-device
 extractor has to reproduce, and a dependency on a library means the training
 cache and the phone disagree about pre-emphasis, windowing or mel scaling in some
 invisible way.  ``SAMPLE_RATE``, ``N_MELS``, ``WIN_SECONDS`` and ``HOP_SECONDS``
-are therefore constants, not options that a caller can quietly change.
+are therefore constants, not options that a caller can quietly change.  Audio that
+arrives at another rate is band-limited before it is decimated (see
+``resample``): a 48 kHz phone recording carries 17-24 kHz content that would
+otherwise fold straight into the band the model listens to.
 
 Features are cached as float16.  Log-mel dynamic range is a few tens of dBs, so
 float16 carries far more precision than the int8 graph that consumes it needs,
@@ -192,20 +195,70 @@ def read_audio(path: str | pathlib.Path) -> tuple[np.ndarray, int]:
     return np.ascontiguousarray(mono, dtype=np.float32), int(rate)
 
 
-def resample(audio: np.ndarray, source_rate: int, target_rate: int = SAMPLE_RATE) -> np.ndarray:
-    """Linear-interpolation resample.
+# Anti-alias filter for audio decoded at a rate other than SAMPLE_RATE.  129 taps
+# of Hamming-windowed sinc gives a ~55 dB stopband over a transition band of
+# about 1.2 kHz at 48 kHz, which is what keeps a 48 kHz phone recording from
+# folding its 17-24 kHz content back into the band the model listens to.  The
+# passband ends at 0.9 of the lower Nyquist: the top few per cent of the band are
+# rolled off rather than folded.
+RESAMPLE_TAPS = 129
+RESAMPLE_ROLLOFF = 0.9
 
-    Only acceptable because Common Voice is already 32 kHz, so this path is not
-    taken for the pretrain corpus.  It does not band-limit, so anything else --
-    a 48 kHz phone recording, say -- has to be resampled properly before it gets
-    here, or content above 16 kHz folds back into the band the model sees.
+
+def _anti_alias_kernel(
+    source_rate: int, bandwidth_hz: float, taps: int = RESAMPLE_TAPS
+) -> np.ndarray:
+    """Hamming-windowed sinc lowpass below ``bandwidth_hz``, unit gain at DC."""
+    if taps % 2 == 0:
+        raise ValueError(f"taps must be odd so the kernel is symmetric, got {taps}")
+    cutoff = RESAMPLE_ROLLOFF * bandwidth_hz
+    normalized = 2.0 * cutoff / source_rate
+    offsets = np.arange(taps, dtype=np.float64) - (taps - 1) / 2.0
+    kernel = normalized * np.sinc(normalized * offsets) * np.hamming(taps)
+    return (kernel / kernel.sum()).astype(np.float32)
+
+
+def _band_limit(audio: np.ndarray, source_rate: int, bandwidth_hz: float) -> np.ndarray:
+    """Zero-phase FIR lowpass, edge-padded so the clip does not fade in or out."""
+    kernel = _anti_alias_kernel(source_rate, bandwidth_hz)
+    pad = (kernel.size - 1) // 2
+    padded = np.pad(audio, (pad, pad), mode="edge")
+    filtered = np.convolve(padded, kernel, mode="same")
+    return filtered[pad : pad + audio.shape[0]].astype(np.float32)
+
+
+def resample(audio: np.ndarray, source_rate: int, target_rate: int = SAMPLE_RATE) -> np.ndarray:
+    """Band-limited resample to ``target_rate``.
+
+    Decimation is the case that matters and the case a straight interpolation
+    gets wrong: a 48 kHz recording carries content up to 24 kHz, and sampling it
+    every third sample folds 17-24 kHz onto 8-11.5 kHz at full amplitude --
+    silently, well inside the band this model listens to.  So the signal is
+    lowpassed below the lower Nyquist first, which costs the top few per cent of
+    the band and buys a stopband that does not leak.
+
+    Upsampling cannot alias, but it runs the same filter: the images left by
+    linear interpolation are a mirror of content near the source Nyquist, so
+    rolling off that edge is what keeps them out of the band.
+
+    This is the one place the cached features are not bit-exact with the
+    on-device extractor, because the device is handed 32 kHz PCM and never needs
+    to resample at all.
     """
     if source_rate == target_rate:
         return audio
-    duration = audio.shape[0] / float(source_rate)
-    source_times = np.arange(audio.shape[0], dtype=np.float64) / source_rate
+    if source_rate <= 0 or target_rate <= 0:
+        raise ValueError(f"sample rates must be positive, got {source_rate} -> {target_rate}")
+
+    signal = np.asarray(audio, dtype=np.float32)
+    if signal.shape[0] == 0:
+        return signal
+    signal = _band_limit(signal, source_rate, min(source_rate, target_rate) / 2.0)
+
+    duration = signal.shape[0] / float(source_rate)
+    source_times = np.arange(signal.shape[0], dtype=np.float64) / source_rate
     target_times = np.arange(int(round(duration * target_rate)), dtype=np.float64) / target_rate
-    return np.interp(target_times, source_times, audio).astype(np.float32)
+    return np.interp(target_times, source_times, signal).astype(np.float32)
 
 
 def mel_filterbank(
@@ -288,6 +341,7 @@ def _cache_clip(job: tuple) -> dict:
     np.save(features_dir / f"{clip.id}.npy", mel.astype(CACHE_DTYPE))
     return {
         "id": clip.id,
+        "rate": rate,
         "speaker": clip.speaker,
         "text": text.normalise(clip.sentence, targets).text,
         "features": (pathlib.Path("features") / f"{clip.id}.npy").as_posix(),
@@ -334,10 +388,15 @@ def write_cache(
 
     rows: list[dict] = []
     counts: Counter = Counter(dropped or ())
+    # The rates the corpus was actually decoded at.  A corpus that arrived above
+    # SAMPLE_RATE went through the anti-alias filter; one below it was upsampled,
+    # and its top mel bands are silence, so the number is worth writing down.
+    rates: Counter = Counter()
     for index, result in enumerate(_cache_all(jobs, max(workers, 1)), 1):
         if "drop" in result:
             counts[result["drop"]] += 1
         else:
+            rates[result.pop("rate")] += 1
             rows.append(result)
         if progress_every and index % progress_every == 0:
             print(f"{index}/{len(jobs)} clips, {len(rows)} cached", flush=True)
@@ -375,6 +434,7 @@ def write_cache(
         "hours": round(sum(row["seconds"] for row in rows) / 3600.0, 3),
         "speakers": len({row["speaker"] for row in rows}),
         "sample_rate": SAMPLE_RATE,
+        "source_rates": {str(rate): count for rate, count in sorted(rates.items())},
         "n_mels": n_mels,
         "win_seconds": WIN_SECONDS,
         "hop_seconds": HOP_SECONDS,
