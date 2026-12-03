@@ -11,6 +11,14 @@ The window is fixed by the deployment target, not by the data (see
 than in the model.  Cropping at random during training and at the centre during
 evaluation is deliberate: a centred crop on every epoch would teach the model
 that the interesting audio is always in the middle.
+
+A manifest row is either ``kind: "logmel"`` (the pretrain cache, ``features``) or
+``kind: "pcm"`` (the fine-tune cache, ``media``).  Both end up as log-mel frames
+before the model sees them; the difference is that PCM is turned into frames here,
+at window time.  That is what lets the fine-tune stage cache raw audio without
+any second cache: the front-end runs per batch instead of once, which is cheap
+because the fine-tune corpus is small, and it means a fixed 5 s window is a
+waveform crop rather than a crop of already-windowed frames.
 """
 
 from __future__ import annotations
@@ -22,18 +30,27 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from . import text
+from . import shape, text
+
+#: Manifest kinds this reader understands.  ``logmel`` is the pretrain cache,
+#: ``pcm`` the fine-tune one.
+KINDS = ("logmel", "pcm")
 
 
 @dataclass(frozen=True)
 class Example:
-    """One utterance in a manifest."""
+    """One utterance in a manifest.
+
+    ``media`` is the cached file the row points at: a ``[frames, n_mels]`` log-mel
+    array for ``kind="logmel"``, a 1-D float16 PCM array for ``kind="pcm"``.
+    """
 
     id: str
     speaker: str
     text: str
-    features: pathlib.Path
+    media: pathlib.Path
     seconds: float = 0.0
+    kind: str = "logmel"
 
 
 def _resolve(root: pathlib.Path, value: str) -> pathlib.Path:
@@ -42,10 +59,12 @@ def _resolve(root: pathlib.Path, value: str) -> pathlib.Path:
 
 
 def read_manifest(path: str | pathlib.Path, root: str | pathlib.Path | None = None) -> list[Example]:
-    """Parse a JSONL manifest of ``id, speaker, text, features`` rows.
+    """Parse a JSONL manifest of ``id, speaker, text`` rows plus their cached file.
 
-    ``features`` is resolved relative to the manifest's own folder, so a manifest
-    stays valid when its directory is moved.
+    The file column is ``features`` for a log-mel cache and ``media`` for a PCM one;
+    a row that names neither is refused, because a manifest that cannot point at
+    its data is not one.  Paths are resolved relative to the manifest's own folder,
+    so a manifest stays valid when its directory is moved.
     """
     manifest = pathlib.Path(path)
     base = manifest.parent if root is None else pathlib.Path(root)
@@ -58,13 +77,23 @@ def read_manifest(path: str | pathlib.Path, root: str | pathlib.Path | None = No
             if not line:
                 continue
             row = json.loads(line)
+            kind = str(row.get("kind", "logmel"))
+            if kind not in KINDS:
+                raise ValueError(f"{manifest}:{number}: unknown kind {kind!r}")
+            column = "media" if kind == "pcm" else "features"
+            value = row.get(column) or row.get("media") or row.get("features")
+            if value is None:
+                raise ValueError(
+                    f"{manifest}:{number}: no cached file; expected {'media' if kind == 'pcm' else 'features'}"
+                )
             try:
                 example = Example(
                     id=str(row["id"]),
                     speaker=str(row["speaker"]),
                     text=str(row["text"]),
-                    features=_resolve(base, row["features"]),
+                    media=_resolve(base, str(value)),
                     seconds=float(row.get("seconds", 0.0)),
+                    kind=kind,
                 )
             except KeyError as error:
                 raise ValueError(f"{manifest}:{number}: missing field {error}") from None
@@ -156,6 +185,61 @@ def load_features(path: str | pathlib.Path, n_mels: int | None = None) -> np.nda
     return np.asarray(array, dtype=np.float32)
 
 
+def load_pcm(path: str | pathlib.Path) -> np.ndarray:
+    """Load one cached PCM array as 1-D float32."""
+    array = np.load(path)
+    if array.ndim != 1:
+        raise ValueError(f"{path}: expected 1-D PCM samples, got shape {array.shape}")
+    return np.asarray(array, dtype=np.float32)
+
+
+def pcm_window(
+    pcm: np.ndarray,
+    frames: int,
+    rng: np.random.Generator | None = None,
+    n_mels: int = 40,
+) -> tuple[np.ndarray, int]:
+    """Cut or pad one PCM clip to ``frames`` mel frames and run the front-end.
+
+    Short audio is padded with silence rather than with a repeated frame: in the
+    waveform domain real silence is what the device will actually be handed, and
+    training on it teaches the blank output the decoder relies on.  The padded
+    frames count as valid input too -- they are 2 s of quiet rather than 2 s of
+    unknown, and CTC should see the whole window.
+
+    The mel front-end is imported here, not at module scope, because
+    ``stt.preprocess`` imports this module: the cache writer writes what this
+    reader reads.
+    """
+    from . import preprocess
+
+    hop_samples = int(round(shape.HOP_SECONDS * preprocess.SAMPLE_RATE))
+    if hop_samples < 1:
+        raise ValueError(f"hop of {shape.HOP_SECONDS}s is shorter than a sample")
+    length = int(frames) * hop_samples
+    if length < 1:
+        raise ValueError(f"a {frames}-frame window is empty")
+
+    signal = np.asarray(pcm, dtype=np.float32)
+    if signal.shape[0] == 0:
+        raise ValueError("PCM file has no samples")
+
+    if signal.shape[0] >= length:
+        if signal.shape[0] == length:
+            start = 0
+        elif rng is None:
+            start = (signal.shape[0] - length) // 2
+        else:
+            start = int(rng.integers(0, signal.shape[0] - length + 1))
+        signal = signal[start : start + length]
+    else:
+        signal = np.pad(signal, (0, length - signal.shape[0]))
+
+    mel = preprocess.log_mel(signal, sample_rate=preprocess.SAMPLE_RATE, n_mels=n_mels)
+    window, _ = fit_window(mel, frames, rng)
+    return window, frames
+
+
 def fit_window(
     array: np.ndarray, frames: int, rng: np.random.Generator | None = None
 ) -> tuple[np.ndarray, int]:
@@ -200,8 +284,11 @@ def collate(
     ids: list[str] = []
 
     for example in examples:
-        array = load_features(example.features, n_mels)
-        stacked, valid = fit_window(array, window.frames, rng)
+        if example.kind == "pcm":
+            stacked, valid = pcm_window(load_pcm(example.media), window.frames, rng, n_mels)
+        else:
+            array = load_features(example.media, n_mels)
+            stacked, valid = fit_window(array, window.frames, rng)
         features.append(stacked)
         input_frames.append(valid)
         targets.append(text.encode(example.text))

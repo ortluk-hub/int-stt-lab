@@ -16,6 +16,8 @@ __all__ = [
     "shape",
     "data",
     "preprocess",
+    "pcm_cache",
+    "augment",
     "model",
     "qat",
     "export",

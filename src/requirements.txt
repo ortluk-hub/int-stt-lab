@@ -4,6 +4,8 @@ torch>=2.2
 numpy>=1.26
 onnx>=1.16
 onnxruntime>=1.18
-# Offline cache writer only (stt/preprocess.py): decodes the Common Voice MP3s.
-# Wheels bundle libsndfile >= 1.1, which is what brings MP3 support.
+# Offline cache writers only (stt/preprocess.py for log-mels, stt/pcm_cache.py
+# for fine-tune PCM and its noise/RIR beds): decodes Common Voice MP3s and the
+# user's own car recordings.  Wheels bundle libsndfile >= 1.1, which is what
+# brings MP3 support.
 soundfile>=0.12

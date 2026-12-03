@@ -246,7 +246,7 @@ def test_cache_writer_produces_a_manifest_the_trainer_can_load() -> None:
         assert all(target for target in batch["targets"])
 
         window, valid = data.fit_window(
-            data.load_features(examples[0].features, preprocess.N_MELS),
+            data.load_features(examples[0].media, preprocess.N_MELS),
             shape.DEFAULT_FRAMES,
         )
         assert window.shape == (shape.DEFAULT_FRAMES, preprocess.N_MELS), window.shape

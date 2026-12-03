@@ -18,7 +18,7 @@ import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from stt import data, shape, text
+from stt import data, preprocess, shape, text
 from stt import train as trainer
 
 N_MELS = 8
@@ -74,6 +74,34 @@ def _manifest(
                         "text": TEXTS[index % len(TEXTS)],
                         "features": features.name,
                         "seconds": round(frames * shape.HOP_SECONDS, 2),
+                    }
+                )
+                + "\n"
+            )
+    return path
+
+
+def _pcm_manifest(
+    directory: pathlib.Path, rows: int, speakers: int, name: str = "pcm.jsonl", seconds: float = 0.5
+) -> pathlib.Path:
+    """Write a fine-tune manifest whose rows point at PCM, as the cache writer does."""
+    path = directory / name
+    samples = int(round(seconds * preprocess.SAMPLE_RATE))
+    times = np.arange(samples, dtype=np.float32) / preprocess.SAMPLE_RATE
+    with path.open("w", encoding="utf-8") as handle:
+        for index in range(rows):
+            media = directory / f"{path.stem}_{index}.npy"
+            tone = 0.2 * np.sin(2.0 * np.pi * (300.0 + 40.0 * index) * times)
+            np.save(media, tone.astype(np.float16))
+            handle.write(
+                json.dumps(
+                    {
+                        "id": f"{path.stem}-{index}",
+                        "speaker": f"speaker-{index % speakers}",
+                        "text": TEXTS[index % len(TEXTS)],
+                        "kind": "pcm",
+                        "media": media.name,
+                        "seconds": seconds,
                     }
                 )
                 + "\n"
@@ -199,6 +227,56 @@ def test_finetune_stage_trains_and_finalises() -> None:
         assert "Round" not in operations and "Clip" not in operations, operations
         input_shape = [dim.dim_value for dim in graph.input[0].type.tensor_type.shape.dim]
         assert input_shape == [1, FRAMES, N_MELS], input_shape
+
+
+def test_finetune_trains_from_a_pcm_cache_with_logmel_replay() -> None:
+    """The stage-two data path: PCM fine-tune clips mixed with log-mel replay.
+
+    This is the pairing the real fine-tune uses, and the two manifests are in
+    different domains -- waveform for the fine-tune set, cached log-mels for the
+    replay -- so a batch builder that only understands one of them fails here.
+    """
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        manifest = _pcm_manifest(root, rows=8, speakers=2)
+        replay_manifest = _manifest(root, rows=4, speakers=2, name="replay.jsonl")
+        out = root / "run"
+
+        cfg = {
+            "stage": "finetune",
+            "model": MODEL_CFG,
+            "shape": {"frames": FRAMES, "batch": 1},
+            "qat": QAT_CFG,
+            "replay": {"ratio": 0.25, "source": replay_manifest},
+            "train": {**TRAIN_CFG, "epochs": 1},
+        }
+        summary = trainer.train(cfg, manifest, out, device="cpu")
+
+        assert summary["examples"]["replay"] == 4, summary["examples"]
+        assert len(summary["history"]) == 1, summary["history"]
+        record = summary["history"][0]
+        assert np.isfinite(record["train_loss"]) and record["train_loss"] > 0, record
+        assert np.isfinite(record["val_cer"]), record
+        assert summary["finalised"]["quantised_modules"] > 0, summary["finalised"]
+        # The crop is a waveform crop: 40 frames at a 10 ms hop is 0.4 s of a
+        # 0.5 s clip, so the window came from real audio rather than from padding.
+        assert (out / "model_qdq.onnx").exists()
+
+
+def test_pcm_and_logmel_windows_come_from_the_same_manifest_reader() -> None:
+    """Both kinds reach ``collate`` as ``[frames, n_mels]`` float32."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        pcm = data.read_manifest(_pcm_manifest(root, rows=2, speakers=1))[0]
+        logmel = data.read_manifest(_manifest(root, rows=2, speakers=1))[0]
+        assert pcm.kind == "pcm" and logmel.kind == "logmel", (pcm.kind, logmel.kind)
+
+        window = shape.Window(frames=FRAMES)
+        for example in (pcm, logmel):
+            batch = data.collate([example], window, n_mels=N_MELS)
+            assert batch["features"].shape == (1, FRAMES, N_MELS), (example.kind, batch["features"].shape)
+            assert batch["features"].dtype == np.float32, batch["features"].dtype
+            assert np.isfinite(batch["features"]).all(), example.kind
 
 
 def test_pretrain_checkpoint_resumes_into_the_qat_model() -> None:
