@@ -86,7 +86,16 @@ class FakeQuant(nn.Module):
 
     def _observe(self, x: torch.Tensor) -> None:
         low, high = self._reduce(x)
-        if self.min_val.numel() != low.numel():
+        # The buffers start at +/-inf as an "uninitialised" sentinel.  A
+        # per-tensor observer holds one value, so the numel check cannot tell the
+        # first batch from a later one and the inf would be blended into the
+        # running range: it never washes out, the span stays at the epsilon
+        # floor and the activation is quantised to zero from then on.  That is
+        # what a scale of 1e-8/255 in the encodings means.
+        uninitialised = not torch.isfinite(self.min_val).all() or not torch.isfinite(
+            self.max_val
+        ).all()
+        if uninitialised or self.min_val.numel() != low.numel():
             self.min_val = low.clone()
             self.max_val = high.clone()
         else:
@@ -106,6 +115,19 @@ class FakeQuant(nn.Module):
             zero_point = torch.clamp(torch.round(self.qmin - self.min_val / scale), self.qmin, self.qmax)
         self.scale = scale.detach()
         self.zero_point = zero_point.detach()
+
+    def observe_exact(self, x: torch.Tensor) -> None:
+        """Replace the observed range with exactly the range of ``x``.
+
+        Used after BatchNorm is folded into a weight: the momentum-smoothed range
+        describes the pre-fold weight, and a smoothed range would keep describing
+        it for many steps.  The scale recorded for the exporter has to belong to
+        the values that are actually shipped, so this path has no momentum.
+        """
+        low, high = self._reduce(x.detach())
+        self.min_val = low.clone()
+        self.max_val = high.clone()
+        self._recompute()
 
     # -- apply -----------------------------------------------------------
     def _broadcast(self, value: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
@@ -209,6 +231,146 @@ def _set_module(root: nn.Module, path: str, replacement: nn.Module) -> None:
     setattr(parent, leaf, replacement)
 
 
+_BN_TYPES = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)
+
+
+def _fold_pair(quantised: _QATBase, bn: nn.Module) -> None:
+    """Fold one BatchNorm into the quantised layer that feeds it, in eval mode."""
+    channels = int(quantised.weight.shape[0])
+    if int(bn.num_features) != channels:
+        raise ValueError(
+            f"cannot fold {type(bn).__name__} with {bn.num_features} features into "
+            f"a layer with {channels} output channels"
+        )
+
+    factor = bn.weight.detach() / torch.sqrt(bn.running_var.detach() + bn.eps)
+    shape = [channels] + [1] * (quantised.weight.dim() - 1)
+    with torch.no_grad():
+        quantised.weight.mul_(factor.view(shape))
+        bias = (
+            quantised.bias.detach()
+            if quantised.bias is not None
+            else torch.zeros_like(bn.running_mean)
+        )
+        folded_bias = (bias - bn.running_mean) * factor + bn.bias
+        if quantised.bias is None:
+            # The conv was built bias=False because BatchNorm supplied the shift;
+            # folding has to supply it now, or the folded conv loses the shift.
+            quantised.bias = nn.Parameter(folded_bias.detach().clone())
+        else:
+            quantised.bias.copy_(folded_bias)
+
+    # Re-observe: every scale the exporter records must describe the folded
+    # weight, since the folded weight is what the converter ships.
+    quantised.w_quant.observe_exact(quantised.weight)
+
+
+def fold_batch_norm(model: nn.Module) -> list[str]:
+    """Fold each BatchNorm into the quantised Conv1d/Linear defined before it.
+
+    Must run in eval mode (``convert_qat`` sets it) so the fold uses running
+    statistics and is an exact rewrite of the forward pass.  Pairing is by
+    definition order among one parent's children -- ``self.conv`` then
+    ``self.bn``, which is how every block in this model is written -- because a
+    module cannot know what consumes its output.
+
+    Returns the module paths that were folded, for the run summary.
+    """
+    if model.training:
+        # BatchNorm in train mode normalises by batch statistics, so there is no
+        # fixed fold to apply and folding anyway would silently change the model.
+        raise RuntimeError(
+            "fold_batch_norm must run in eval mode: the fold uses running statistics"
+        )
+
+    folded: list[str] = []
+    for parent_name, parent in list(model.named_modules()):
+        children = list(parent.named_children())
+        for index, (_child_name, child) in enumerate(children[:-1]):
+            next_name, next_child = children[index + 1]
+            if not isinstance(child, _QATBase) or not isinstance(next_child, _BN_TYPES):
+                continue
+            _fold_pair(child, next_child)
+            setattr(parent, next_name, nn.Identity())
+            path = f"{parent_name}.{children[index][0]}" if parent_name else children[index][0]
+            folded.append(path)
+    return folded
+
+
+class _PlainLinear(nn.Module):
+    """Linear layer with its weight in ONNX's MatMul layout, ``[in, out]``.
+
+    ``nn.Linear`` stores ``[out, in]`` and computes ``x @ weight.T``.  The
+    exporters render that transpose either as a Transpose node on the shipped
+    weight or, with constant folding, as a synthetic ``onnx::MatMul_12``
+    initialiser -- and the second one loses the parameter name that QDQ insertion
+    and the encoding overrides attach to.  Storing the transpose here removes
+    both problems instead of working around them, and the graph then reads like
+    ONNX wants a MatMul to read: the weight is the second input, and its output
+    channels are axis 1.
+    """
+
+    def __init__(self, weight: torch.Tensor, bias: torch.Tensor | None) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(weight.transpose(0, 1).contiguous().clone())
+        self.bias = nn.Parameter(bias.clone()) if bias is not None else None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = torch.matmul(x, self.weight)
+        return out if self.bias is None else out + self.bias
+
+
+def strip_qat(model: nn.Module) -> list[str]:
+    """Replace the fake-quant wrappers with plain layers holding the baked weights.
+
+    Call this *after* ``collect_qparams``: the encodings come from the wrappers.
+
+    Why it is necessary rather than cosmetic: ``QATConv1d``/``QATLinear`` apply
+    their quantise-dequantise as tensor arithmetic, so tracing them writes
+    Div/Round/Clip/Sub/Mul into the graph -- a second, unrecorded copy of the
+    rounding that ``export.insert_qdq`` expresses properly, plus a ``Clip-13``
+    the converter does not accept.  Stripping leaves Conv/Gemm, and the QDQ
+    insertion then adds exactly one pair per recorded boundary.
+
+    Returns the module paths that were unwrapped.
+    """
+    stripped: list[str] = []
+    for name, module in list(model.named_modules()):
+        if not name or not isinstance(module, _QATBase):
+            continue
+        if isinstance(module, QATConv1d):
+            out_channels, in_channels, kernel = (int(size) for size in module.weight.shape)
+            replacement = nn.Conv1d(
+                in_channels,
+                out_channels,
+                kernel,
+                stride=module.stride,
+                padding=module.padding,
+                dilation=module.dilation,
+                groups=module.groups,
+                bias=module.bias is not None,
+            )
+        elif isinstance(module, QATLinear):
+            replacement = _PlainLinear(
+                module.weight.detach(),
+                module.bias.detach() if module.bias is not None else None,
+            )
+        else:  # pragma: no cover - _QATBase has exactly two subclasses
+            raise TypeError(f"no plain equivalent for {type(module).__name__}")
+
+        if not isinstance(replacement, _PlainLinear):
+            # _PlainLinear is built from the trained tensors and holds the
+            # transposed layout, so copying the layer's own weight onto it would
+            # be a shape error rather than a no-op.
+            with torch.no_grad():
+                replacement.weight.copy_(module.weight)
+                if module.bias is not None:
+                    replacement.bias.copy_(module.bias)
+        _set_module(model, name, replacement)
+        stripped.append(name)
+    return stripped
+
+
 def _scheme(spec: dict) -> QScheme:
     """Build a scheme from a config block, ignoring prose annotations.
 
@@ -259,17 +421,25 @@ def enable_qat(model: nn.Module, plan: dict) -> list[str]:
 
 
 def convert_qat(model: nn.Module) -> nn.Module:
-    """Freeze observers and bake the quantised weight values into the parameters.
+    """Freeze observers, fold BatchNorm, then bake the quantised weight values.
+
+    The order is the point.  BatchNorm has to fold before the encodings are
+    recorded, because the scale of a conv weight must describe the weight the
+    converter will ship -- after a fold that is the folded one, and a scale taken
+    before the fold is wrong by the BatchNorm scale factor on every channel.
+    Only then is the fake-quantised weight written back into the parameter, so
+    the float graph carries exactly the values whose codes were trained.
 
     After this the model is a float model whose weights happen to be exactly
     representable in the target integer format, which is what gets exported and
-    then wrapped in QDQ nodes.
+    then wrapped in QDQ nodes (``strip_qat`` first, see there).
     """
     model.eval()
     for module in model.modules():
         if isinstance(module, FakeQuant):
             module.frozen = True
             module.enabled = True
+    fold_batch_norm(model)
     with torch.no_grad():
         for module in model.modules():
             if isinstance(module, _QATBase):

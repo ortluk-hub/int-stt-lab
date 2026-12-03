@@ -155,6 +155,13 @@ def test_qdq_export_keeps_encodings() -> None:
     qat.convert_qat(model)
     qparams = qat.collect_qparams(model, text.VOCAB_SIZE)
     assert set(qparams["modules"]) == {"encoder.0.conv", "head"}, sorted(qparams["modules"])
+    # The QDQ graph is compared against the trained function, which is the model
+    # *with* fake-quant applied -- stripping happens after this point.
+    model.eval()
+    with torch.no_grad():
+        reference = model(inputs).clone()
+    # The wrappers are stripped before export; the encodings are already recorded.
+    assert qat.strip_qat(model) == ["encoder.0.conv", "head"], list(model.named_modules())
 
     with tempfile.TemporaryDirectory() as directory:
         float_path = f"{directory}/model_float.onnx"
@@ -199,15 +206,135 @@ def test_qdq_export_keeps_encodings() -> None:
         assert session.get_inputs()[0].shape[0] in ("batch", None), session.get_inputs()[0].shape
         onnx_out = session.run(None, {"features": inputs.numpy()})[0]
 
-        model.eval()
-        with torch.no_grad():
-            torch_out = model(inputs).numpy()
+        torch_out = reference.numpy()
 
         assert onnx_out.shape == torch_out.shape, (onnx_out.shape, torch_out.shape)
         assert np.isfinite(onnx_out).all()
         relative = np.linalg.norm(onnx_out - torch_out) / max(np.linalg.norm(torch_out), 1e-9)
         print(f"     QDQ vs torch relative error: {relative:.4f}")
         assert relative < 0.25, f"QDQ graph diverges from the trained model: {relative:.4f}"
+
+
+def test_activation_observer_learns_a_real_range() -> None:
+    """The first batch must replace the sentinel range, not average with infinity.
+
+    A collapsed activation scale is invisible in the graph -- the encodings are
+    self-consistent, they just describe an input quantised to nothing -- so it needs
+    an assertion of its own: int8 has to keep most of the signal.
+    """
+    model = _tiny_model()
+    qat.enable_qat(model, qat.build_qat_plan(QAT_CFG))
+    inputs = torch.randn(2, 24, MODEL_CFG["n_mels"])
+    model.train()
+    with torch.no_grad():
+        model(inputs)
+
+    conv = dict(model.named_modules())["encoder.0.conv"]
+    assert torch.isfinite(conv.a_quant.scale).all(), conv.a_quant.scale
+    assert float(conv.a_quant.scale) > 1e-6, conv.a_quant.scale
+    roundtrip = conv.a_quant.quantize_dequantize(inputs)
+    relative = float((roundtrip - inputs).norm() / inputs.norm())
+    assert relative < 0.05, f"int8 activation round trip lost {relative:.3f} of the signal"
+
+
+def test_batch_norm_fold_is_exact_and_rescales_the_weight() -> None:
+    """Folding changes the weight, so the recorded scale must change with it."""
+    model = _tiny_model()
+    qat.enable_qat(model, qat.build_qat_plan(QAT_CFG))
+    inputs = _exercise(model)
+    model.eval()
+
+    # Disable the fake quantisers while comparing: folding is an exact rewrite of
+    # the float graph, but it is *not* exact after rounding, because q(w * f) is
+    # not q(w) * f.  Mixing the two would test quantisation error, not the fold.
+    for module in model.modules():
+        if isinstance(module, qat.FakeQuant):
+            module.enabled = False
+    with torch.no_grad():
+        before = model(inputs).clone()
+
+    folded = qat.fold_batch_norm(model)
+    assert folded == ["encoder.0.conv"], folded
+
+    with torch.no_grad():
+        after = model(inputs)
+    assert torch.allclose(before, after, atol=1e-5, rtol=1e-5), (
+        (before - after).abs().max().item()
+    )
+
+    modules = dict(model.named_modules())
+    assert isinstance(modules["encoder.0.bn"], torch.nn.Identity)
+    conv = modules["encoder.0.conv"]
+    assert conv.bias is not None, "the folded conv lost BatchNorm's shift"
+
+    # A per-channel, pre-fold scale is wrong by the BatchNorm factor; the
+    # recorded one has to describe the folded weight.
+    expected = conv.weight.detach().abs().amax(dim=(1, 2)) / conv.w_quant.qmax
+    assert torch.allclose(conv.w_quant.scale, expected, rtol=1e-5), (
+        conv.w_quant.scale[:4].tolist(),
+        expected[:4].tolist(),
+    )
+
+
+def test_fold_refuses_to_run_in_training_mode() -> None:
+    model = _tiny_model()
+    qat.enable_qat(model, qat.build_qat_plan(QAT_CFG))
+    _exercise(model)
+    try:
+        qat.fold_batch_norm(model)
+    except RuntimeError:
+        return
+    raise AssertionError("fold_batch_norm folded with batch statistics")
+
+
+def test_strip_qat_keeps_the_baked_weights_and_drops_the_arithmetic() -> None:
+    """What is stripped is the rounding, not the values: the weights stay baked."""
+    import onnx
+
+    model = _tiny_model()
+    qat.enable_qat(model, qat.build_qat_plan(QAT_CFG))
+    inputs = _exercise(model)
+    qat.convert_qat(model)
+    qat.collect_qparams(model, text.VOCAB_SIZE)
+    before = {
+        name: module.weight.detach().clone()
+        for name, module in model.named_modules()
+        if isinstance(module, qat._QATBase)
+    }
+
+    stripped = qat.strip_qat(model)
+    assert stripped == ["encoder.0.conv", "head"], stripped
+    assert not [m for m in model.modules() if isinstance(m, qat._QATBase)]
+
+    modules = dict(model.named_modules())
+    assert isinstance(modules["encoder.0.conv"], torch.nn.Conv1d)
+    assert torch.equal(modules["encoder.0.conv"].weight, before["encoder.0.conv"])
+    # The linear weight is stored in ONNX's MatMul layout, i.e. transposed.
+    assert torch.equal(modules["head"].weight, before["head"].transpose(0, 1)), (
+        "the stripped head does not carry the trained weights"
+    )
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = f"{directory}/stripped.onnx"
+        export.export_float_onnx(model, path, MODEL_CFG["n_mels"], frames=inputs.shape[1])
+        operations = [node.op_type for node in onnx.load(path).graph.node]
+        assert "Round" not in operations, operations
+        assert "Clip" not in operations, operations
+
+
+def test_export_refuses_a_model_with_fake_quant_still_attached() -> None:
+    model = _tiny_model()
+    qat.enable_qat(model, qat.build_qat_plan(QAT_CFG))
+    inputs = _exercise(model)
+    qat.convert_qat(model)
+    with tempfile.TemporaryDirectory() as directory:
+        try:
+            export.export_float_onnx(
+                model, f"{directory}/unstripped.onnx", MODEL_CFG["n_mels"], frames=inputs.shape[1]
+            )
+        except AssertionError:
+            return
+    raise AssertionError("export accepted a graph carrying fake-quant arithmetic")
 
 
 def main() -> int:

@@ -167,14 +167,38 @@ def test_finetune_stage_trains_and_finalises() -> None:
         assert len(summary["history"]) == 2, summary["history"]
         assert all(record["train_loss"] > 0 for record in summary["history"])
 
-        for name in ("last.pt", "best.pt", "final_int.pt", "qparams.json", "summary.json"):
+        for name in (
+            "last.pt",
+            "best.pt",
+            "final_int.pt",
+            "qparams.json",
+            "summary.json",
+            "model_float.onnx",
+            "model_qdq.onnx",
+            "quantization_overrides.json",
+        ):
             assert (out / name).exists(), name
 
         qparams = json.loads((out / "qparams.json").read_text(encoding="utf-8"))
         assert qparams["vocab_size"] == text.VOCAB_SIZE
         assert "head" in qparams["modules"], sorted(qparams["modules"])
         assert "encoder.0.conv" in qparams["modules"], sorted(qparams["modules"])
-        assert summary["finalised"]["quantised_modules"] == len(qparams["modules"])
+
+        finalised = summary["finalised"]
+        assert finalised["quantised_modules"] == len(qparams["modules"])
+        # Both layers are 8-bit here, so both travel inside the graph.
+        assert finalised["in_graph_modules"] == ["encoder.0.conv", "head"], finalised
+        assert finalised["deferred_modules"] == {}, finalised
+        assert finalised["stripped_modules"] == ["encoder.0.conv", "head"], finalised
+
+        # The converter-bound graph is static and carries no fake-quant residue.
+        import onnx
+
+        graph = onnx.load(finalised["onnx"]).graph
+        operations = {node.op_type for node in graph.node}
+        assert "Round" not in operations and "Clip" not in operations, operations
+        input_shape = [dim.dim_value for dim in graph.input[0].type.tensor_type.shape.dim]
+        assert input_shape == [1, FRAMES, N_MELS], input_shape
 
 
 def test_pretrain_checkpoint_resumes_into_the_qat_model() -> None:

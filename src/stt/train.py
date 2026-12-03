@@ -358,6 +358,8 @@ def train(
 
     finalised = None
     if quantised:
+        # Fold BatchNorm first, then record the encodings: a scale taken before
+        # the fold describes a weight the converter never sees.
         model = qat.convert_qat(model)
         qparams = qat.collect_qparams(model, text.VOCAB_SIZE)
         export.save_qparams(qparams, str(out / "qparams.json"))
@@ -365,10 +367,35 @@ def train(
             _checkpoint(model, cfg, history[-1]["epoch"], history[-1], quantised),
             out / "final_int.pt",
         )
+
+        # The wrappers have done their job once the encodings are recorded;
+        # leaving them on traces their rounding into the graph as well.
+        stripped = qat.strip_qat(model)
+        float_path = export.export_float_onnx(
+            model,
+            str(out / "model_float.onnx"),
+            n_mels=n_mels,
+            frames=window.frames,
+            batch=window.batch,
+            static=True,
+        )
+        qdq_path = export.insert_qdq(float_path, str(out / "model_qdq.onnx"), qparams)
+        overrides = export.build_quantization_overrides(qparams, qdq_path)
+        export.assert_overrides_resolve(qdq_path, overrides)
+        export.save_quantization_overrides(
+            overrides, str(out / "quantization_overrides.json")
+        )
+        report = export.assert_encodings_survive(qdq_path, qparams)
+
         finalised = {
             "checkpoint": str(out / "final_int.pt"),
             "qparams": str(out / "qparams.json"),
+            "onnx": qdq_path,
+            "overrides": str(out / "quantization_overrides.json"),
             "quantised_modules": len(qparams["modules"]),
+            "stripped_modules": stripped,
+            "in_graph_modules": sorted(report["modules"]),
+            "deferred_modules": report["deferred"],
         }
 
     summary = {

@@ -47,13 +47,23 @@ def int_range(bits: int, symmetric: bool) -> tuple[int, int]:
     return 0, (1 << bits) - 1
 
 
-def _expand(value: np.ndarray, ndim: int, per_channel: bool) -> np.ndarray:
+def _expand(value: np.ndarray, ndim: int, per_channel: bool, axis: int = 0) -> np.ndarray:
     flat = np.asarray(value, dtype=np.float32).reshape(-1)
     if not per_channel:
         return flat.reshape([1] * ndim)
     shape = [1] * ndim
-    shape[0] = flat.size
+    shape[axis] = flat.size
     return flat.reshape(shape)
+
+
+def _channel_axis(node) -> int:
+    """Which axis of a weight carries the output channels.
+
+    A Conv weight is ``[out, in, k]``.  A MatMul weight is ``[in, out]``, because
+    that is what ONNX MatMul means; ``qat.strip_qat`` stores linear weights that
+    way so the graph carries no transpose of the shipped parameter.
+    """
+    return 1 if node.op_type == "MatMul" else 0
 
 
 # ONNX added int16/int4 support to QuantizeLinear/DequantizeLinear in opset 21,
@@ -115,7 +125,33 @@ def export_float_onnx(
         kwargs["dynamo"] = False
     with torch.no_grad():
         torch.onnx.export(model, (dummy,), path, **kwargs)
+    assert_no_fake_quant_residue(path)
     return path
+
+
+# The only things in this model that round or clamp are the fake-quant modules
+# (and, after BatchNorm folds, nothing else).  If one of these appears in the
+# float graph, the wrappers were still attached while it was traced.
+_FAKE_QUANT_RESIDUE = ("Round", "Clip")
+
+
+def assert_no_fake_quant_residue(path: str) -> None:
+    """The float graph must be plain Conv/Gemm; rounding is QDQ's job.
+
+    ``QATConv1d``/``QATLinear`` apply their quantise-dequantise as tensor
+    arithmetic, so tracing them leaves Div/Round/Clip/Sub/Mul in the graph -- a
+    second, unrecorded copy of the rounding that ``insert_qdq`` expresses
+    properly, and a ``Clip-13`` the converter does not accept.  ``qat.strip_qat``
+    removes the wrappers before export; this check turns a forgotten call into a
+    failing export instead of a graph that quietly needs unsupported ops.
+    """
+    graph = onnx.load(path).graph
+    found = sorted({node.op_type for node in graph.node if node.op_type in _FAKE_QUANT_RESIDUE})
+    if found:
+        raise AssertionError(
+            f"{path} still contains fake-quant arithmetic {found}; call "
+            "qat.strip_qat(model) after collect_qparams and before exporting"
+        )
 
 
 def insert_qdq(src_path: str, dst_path: str, qparams: dict) -> str:
@@ -145,6 +181,7 @@ def insert_qdq(src_path: str, dst_path: str, qparams: dict) -> str:
         raise ValueError("qparams contain no quantised modules; nothing to insert")
 
     consumed: set[str] = set()
+    matched: set[str] = set()
     produced: dict[str, str] = {}
     # A weight or activation may feed more than one node; build each set of
     # quantise nodes once and reuse it, or the initialiser names collide.
@@ -182,9 +219,17 @@ def insert_qdq(src_path: str, dst_path: str, qparams: dict) -> str:
                     np.asarray(weight_spec["zero_point"], dtype=np.float32)
                 ).reshape(-1)
 
-                scale_b = _expand(scale, weight.ndim, per_channel)
+                axis = _channel_axis(node)
+                if per_channel and int(weight.shape[axis]) != scale.size:
+                    raise ValueError(
+                        f"{weight_name}: {scale.size} per-channel scales but axis {axis} "
+                        f"of {weight.shape} has {weight.shape[axis]} entries"
+                    )
+
+                scale_b = _expand(scale, weight.ndim, per_channel, axis)
                 codes = np.clip(
-                    np.rint(weight / scale_b) + _expand(zero_point, weight.ndim, per_channel),
+                    np.rint(weight / scale_b)
+                    + _expand(zero_point, weight.ndim, per_channel, axis),
                     qmin,
                     qmax,
                 )
@@ -201,12 +246,13 @@ def insert_qdq(src_path: str, dst_path: str, qparams: dict) -> str:
                         [q_name, scale_name, zero_name],
                         [dequant_name],
                         name=f"{module_path}.wdq",
-                        **({"axis": 0} if per_channel else {}),
+                        **({"axis": axis} if per_channel else {}),
                     )
                 )
                 emitted_weight[module_path] = dequant_name
                 consumed.add(weight_name)
             node.input[weight_index] = emitted_weight[module_path]
+            matched.add(module_path)
 
             activation_spec = spec.get("act_in")
             source = node.input[0]
@@ -244,6 +290,19 @@ def insert_qdq(src_path: str, dst_path: str, qparams: dict) -> str:
                 node.input[0] = produced[source] if module_path not in emitted_activation else emitted_activation[module_path]
 
         nodes.append(node)
+
+    unmatched = sorted(
+        path
+        for path, spec in qparams["modules"].items()
+        if path not in matched and not needs_overrides(spec)
+    )
+    if unmatched:
+        raise ValueError(
+            "these quantised weights feed no Conv/Gemm/MatMul, so the QDQ insertion "
+            f"would silently skip them: {unmatched}. This is what an unfolded "
+            "BatchNorm looks like after export (parameters become onnx::Conv_18); "
+            "convert_qat folds it before the export."
+        )
 
     del graph.node[:]
     graph.node.extend(nodes)
@@ -309,10 +368,20 @@ def build_quantization_overrides(qparams: dict, onnx_path: str) -> dict:
     """
     graph = onnx.load(onnx_path).graph
 
-    weight_outputs: dict[str, str] = {}
+    # Which activation each layer multiplies.  It is the tensor the layer consumes
+    # at input 0: keying the encoding by the layer's *output* would attach it to a
+    # tensor that is not the one QAT observed.  A Transpose in front of a linear
+    # weight belongs to the weight, not the activation, so it is followed back.
+    transposed: dict[str, str] = {}
     for node in graph.node:
-        if len(node.input) > 1:  # Conv/Gemm expose the weight at index 1
-            weight_outputs.setdefault(node.input[1], node.output[0])
+        if node.op_type == "Transpose" and len(node.input) == 1:
+            transposed[node.output[0]] = node.input[0]
+
+    layer_inputs: dict[str, str] = {}
+    for node in graph.node:
+        if node.op_type in ("Conv", "Gemm", "MatMul") and len(node.input) > 1:
+            weight = transposed.get(node.input[1], node.input[1])
+            layer_inputs.setdefault(weight, node.input[0])
 
     activations: dict[str, list] = {}
     parameters: dict[str, list] = {}
@@ -346,12 +415,12 @@ def build_quantization_overrides(qparams: dict, onnx_path: str) -> dict:
 
         activation_spec = spec.get("act_in")
         if activation_spec:
-            output_name = weight_outputs.get(weight_name)
-            if output_name is None:
+            activation_name = layer_inputs.get(weight_name)
+            if activation_name is None:
                 raise ValueError(
                     f"cannot find the operator consuming {weight_name} in {onnx_path}"
                 )
-            activations[output_name] = [_tensor_encoding(activation_spec)]
+            activations[activation_name] = [_tensor_encoding(activation_spec)]
 
     return {"activation_encodings": activations, "param_encodings": parameters}
 
