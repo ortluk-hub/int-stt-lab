@@ -17,24 +17,28 @@ What it does to a clip
    twelve-second clip cropped to five seconds still carries a twelve-second
    transcript, and CTC cannot be asked to align that.  Splitting long clips at
    silence needs a forced aligner and is its own piece of work.
-3. Apply the ``augment`` block from ``finetune.json`` on the waveform: reverb
-   drawn from ``data/rir``, then noise from ``data/noise/car`` at an SNR drawn
-   from ``augment.snr_db``.
-4. Write the samples as float16 and one manifest row per clip.
+3. Write the samples as float16 and one manifest row per clip.
 
-One variant per clip, chosen deterministically from the seed and the clip id.  The
-alternative -- re-drawing the reverb and SNR every epoch -- is more augmentation
-for free, but it belongs in the training loop, not in a cache whose whole point is
-that ``python -m stt.pcm_cache`` twice gives the same bytes twice.  The trade is
-recorded in ``pcm_summary.json`` rather than left implicit.
+What it does not do is augment.  Noise and reverb are mixed onto each training
+window by ``stt.augment.Augmenter``, once per epoch, so a clip seen fifteen times
+is fifteen variants.  Two reasons it moved there: a variant baked into the cache
+is the only variant the model ever sees, and a cache that carries reverb would be
+convolved a second time the moment the loop mixes its own.  So what lands on disk
+is the dry signal, and ``pcm_summary.json`` says so instead of leaving the reader
+to guess whether the numbers describe an augmented corpus.
+
+The same argument applies to the noise beds and RIRs: they are loaded by the
+trainer, from the ``augment`` block of the stage config, and this writer never
+opens them.  Re-running it is therefore free of any augmenter state, and two runs
+with the same seed give the same bytes.
 
 Level is relative, not absolute
 -------------------------------
-Noise is mixed against each clip's own RMS, so nothing here normalises the corpus
-to a common level.  That is deliberate: the device's front-end decides absolute
-level, and level-normalising here would hide a real recording problem (a phone
-that clipped, or an AGC that pumped) behind a tidy cache.  If the recordings come
-in at wildly different levels, that is worth seeing in the summary first.
+Nothing here normalises the corpus to a common level.  That is deliberate: the
+device's front-end decides absolute level, and level-normalising here would hide a
+real recording problem (a phone that clipped, or an AGC that pumped) behind a tidy
+cache.  If the recordings come in at wildly different levels, that is worth seeing
+in the summary first.
 
 Size
 ----
@@ -46,48 +50,26 @@ be for the pretrain corpus, which is why only this stage caches PCM.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import pathlib
 from collections import Counter
 
 import numpy as np
 
-from . import augment, data, preprocess, shape, text
+from . import data, preprocess, shape, text
 
 SAMPLE_RATE = preprocess.SAMPLE_RATE
 CACHE_DTYPE = np.float16
 
 
-def _rng(seed: int, clip_id: str) -> np.random.Generator:
-    """Per-clip generator: the same seed and id give the same augmentation.
-
-    Seeding by position in the corpus would reshuffle the whole cache whenever the
-    metadata file gained a row, which makes a re-run impossible to diff.
-    """
-    digest = hashlib.sha256(f"{seed}:{clip_id}".encode()).digest()
-    return np.random.default_rng([int(seed), int.from_bytes(digest[:4], "big")])
-
-
-def augment_config(config: dict) -> dict:
-    """Pull and validate the ``augment`` block out of a stage config."""
-    if not isinstance(config, dict):
-        raise ValueError("the config must be a JSON object")
-    return augment.validate(config.get("augment", {}))
-
-
 def _cache_clip(
     clip: preprocess.Clip,
     pcm_dir: pathlib.Path,
-    cfg: dict,
-    beds: list[tuple[str, np.ndarray]],
-    rirs: list[tuple[str, np.ndarray]],
-    seed: int,
     min_seconds: float,
     max_seconds: float,
     targets: str,
 ) -> dict:
-    """Decode, augment and cache one clip."""
+    """Decode, filter and cache one clip as dry PCM."""
     audio, rate = preprocess.read_audio(clip.audio)
     seconds = audio.shape[0] / float(rate)
     if seconds < min_seconds:
@@ -99,8 +81,7 @@ def _cache_clip(
     if speech.shape[0] == 0:
         return {"drop": "no_samples", "id": clip.id}
 
-    samples, record = augment.augment(speech, cfg, beds, rirs, _rng(seed, clip.id))
-    np.save(pcm_dir / f"{clip.id}.npy", samples.astype(CACHE_DTYPE))
+    np.save(pcm_dir / f"{clip.id}.npy", speech.astype(CACHE_DTYPE))
 
     return {
         "id": clip.id,
@@ -108,20 +89,16 @@ def _cache_clip(
         "text": text.normalise(clip.sentence, targets).text,
         "kind": "pcm",
         "media": (pathlib.Path("pcm") / f"{clip.id}.npy").as_posix(),
-        "seconds": round(samples.shape[0] / SAMPLE_RATE, 3),
+        "seconds": round(speech.shape[0] / SAMPLE_RATE, 3),
         "source_rate": rate,
         "raw_text": clip.sentence,
-        "augmentation": record,
     }
 
 
 def write_cache(
     clips: list[preprocess.Clip],
     out_dir: str | pathlib.Path,
-    config: dict,
     *,
-    noise_dir: str | pathlib.Path | None = None,
-    rir_dir: str | pathlib.Path | None = None,
     min_seconds: float = 0.5,
     max_seconds: float | None = None,
     targets: str = "spoken",
@@ -130,47 +107,22 @@ def write_cache(
     dropped: Counter | None = None,
     progress_every: int = 500,
 ) -> dict:
-    """Cache ``clips`` as augmented PCM under ``out_dir``; write manifest + summary."""
-    cfg = augment_config(config)
+    """Cache ``clips`` as dry PCM under ``out_dir``; write manifest + summary."""
     out = pathlib.Path(out_dir)
     pcm_dir = out / "pcm"
     pcm_dir.mkdir(parents=True, exist_ok=True)
-
-    beds: list[tuple[str, np.ndarray]] = []
-    rirs: list[tuple[str, np.ndarray]] = []
-    if cfg["p_noise"] > 0.0:
-        source = noise_dir if noise_dir is not None else config["augment"].get("noise_beds")
-        if not source:
-            raise ValueError(
-                "augment.p_noise is set but the config names no augment.noise_beds folder"
-            )
-        beds = augment.load_beds(source)
-    if cfg["p_rir"] > 0.0:
-        source = rir_dir if rir_dir is not None else config["augment"].get("rir")
-        if not source:
-            raise ValueError("augment.p_rir is set but the config names no augment.rir folder")
-        rirs = augment.load_rirs(source)
 
     limit = shape.DEFAULT_FRAMES * preprocess.HOP_SECONDS if max_seconds is None else max_seconds
     counts: Counter = Counter(dropped or ())
     rates: Counter = Counter()
     rows: list[dict] = []
-    noisy = 0
-    reverberant = 0
-    scaled = 0
 
     for index, clip in enumerate(clips, 1):
-        result = _cache_clip(
-            clip, pcm_dir, cfg, beds, rirs, seed, min_seconds, limit, targets
-        )
+        result = _cache_clip(clip, pcm_dir, min_seconds, limit, targets)
         if "drop" in result:
             counts[result["drop"]] += 1
         else:
             rates[result.pop("source_rate")] += 1
-            record = result["augmentation"]
-            noisy += record["noise"] is not None
-            reverberant += record["rir"] is not None
-            scaled += record["scale"] < 1.0
             rows.append(result)
         if progress_every and index % progress_every == 0:
             print(f"{index}/{len(clips)} clips, {len(rows)} cached", flush=True)
@@ -198,7 +150,6 @@ def write_cache(
     if overlap:
         raise AssertionError(f"clip split shares clips: {sorted(overlap)}")
 
-    snrs = [row["augmentation"]["snr_db"] for row in rows if row["augmentation"]["snr_db"] is not None]
     summary = {
         "tsv_rows": len(clips),
         "kept": len(rows),
@@ -210,21 +161,13 @@ def write_cache(
         "cache_dtype": np.dtype(CACHE_DTYPE).name,
         "window_seconds": shape.DEFAULT_FRAMES * preprocess.HOP_SECONDS,
         "augment": {
-            "stage": cfg["stage"],
-            "snr_db": cfg["snr_db"],
-            "p_noise": cfg["p_noise"],
-            "p_rir": cfg["p_rir"],
-            "noise_beds": len(beds),
-            "rirs": len(rirs),
-            "augmented": {"noise": noisy, "rir": reverberant},
-            "snr_applied": None
-            if not snrs
-            else [round(min(snrs), 3), round(max(snrs), 3)],
-            # A clip that had to be turned down is a clip whose room plus noise was
-            # louder than full scale; it is not an error, but it is why the peak of
-            # the cleaned clip can be lower than augmentation would suggest.
-            "scaled_for_headroom": scaled,
-            "variants_per_clip": 1,
+            "applied": "train-time",
+            "comment": (
+                "Dry PCM on purpose: stt.train mixes noise and reverb onto each "
+                "window once per epoch, so one clip is many variants. Baking a "
+                "variant in here would fix it for every epoch and convolve the "
+                "reverb twice."
+            ),
         },
         "val_fraction": val_fraction,
         "split": {"train": len(split["train"]), "val": len(split["val"]), "by": "clip"},
@@ -236,16 +179,11 @@ def write_cache(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Cache fine-tune PCM with waveform noise and reverb augmentation."
+        description="Cache fine-tune PCM for training-time waveform augmentation."
     )
     parser.add_argument("--tsv", required=True, help="metadata TSV (path, sentence, client_id)")
     parser.add_argument("--clips-dir", required=True, help="folder the 'path' column is relative to")
     parser.add_argument("--out", required=True, help="cache directory to write")
-    parser.add_argument(
-        "--config", required=True, help="stage config whose augment block to apply, e.g. src/configs/finetune.json"
-    )
-    parser.add_argument("--noise-dir", default=None, help="override augment.noise_beds")
-    parser.add_argument("--rir-dir", default=None, help="override augment.rir")
     parser.add_argument(
         "--durations",
         default=None,
@@ -259,10 +197,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-up-votes", type=int, default=0, help="0 disables the vote filter")
     parser.add_argument("--max-chars", type=int, default=preprocess.MAX_CHARS)
     parser.add_argument("--limit", type=int, default=None, help="cache at most N clips")
-    parser.add_argument("--seed", type=int, default=0, help="augmentation and split seed")
+    parser.add_argument("--seed", type=int, default=0, help="split seed")
     arguments = parser.parse_args(argv)
 
-    config = json.loads(pathlib.Path(arguments.config).read_text(encoding="utf-8"))
     durations = preprocess.read_durations(arguments.durations) if arguments.durations else None
     clips = preprocess.load_clips(arguments.tsv, arguments.clips_dir, durations)
     kept, dropped = preprocess.select_clips(
@@ -281,9 +218,6 @@ def main(argv: list[str] | None = None) -> int:
     summary = write_cache(
         kept,
         arguments.out,
-        config,
-        noise_dir=arguments.noise_dir,
-        rir_dir=arguments.rir_dir,
         min_seconds=arguments.min_seconds,
         max_seconds=arguments.max_seconds,
         val_fraction=arguments.val_fraction,

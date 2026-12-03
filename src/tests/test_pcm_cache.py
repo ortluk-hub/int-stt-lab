@@ -1,9 +1,14 @@
-"""The fine-tune cache: waveform augmentation, the PCM manifest and the window.
+"""The fine-tune cache: dry PCM, the manifest, the window and the augmenter.
 
 The end-to-end test is the load-bearing one.  It writes a corpus through the
 writer, reads it back through ``stt.data`` and builds a training batch, so the
 manifest contract and the PCM crop are checked together rather than in isolation
 -- which is the failure that would otherwise appear an hour into a fine-tune.
+
+The augmentation tests moved with the augmentation.  Noise and reverb are now
+mixed onto each window inside the training loop, so what is worth checking is that
+the cache stays dry, that two epochs of the same clip differ, and that a cached
+log-mel (the replay corpus) is never touched by a waveform augmenter.
 
 What these tests cannot show is whether the noise floors are *the right* noise
 floors: that is a question about the recordings, not about the code.  They check
@@ -99,6 +104,10 @@ def _config(root: pathlib.Path, *, p_noise: float = 1.0, p_rir: float = 1.0, **o
     return {"stage": "finetune", "augment": block}
 
 
+def _augmenter(root: pathlib.Path, seed: int | list[int] = 0, **overrides) -> augment.Augmenter:
+    return augment.Augmenter.from_config(_config(root, **overrides), seed=seed)
+
+
 def _beds_and_rirs(root: pathlib.Path):
     noise_dir = root / "noise"
     rir_dir = root / "rir"
@@ -106,6 +115,14 @@ def _beds_and_rirs(root: pathlib.Path):
     _write_wav(noise_dir / "cabin_b.wav", _noise_bed(seed=11), rate=44100)
     _write_wav(rir_dir / "cabin_a.wav", _rir(), rate=32000)
     return noise_dir, rir_dir
+
+
+def _cached(root: pathlib.Path, rows: int = 4):
+    """A corpus on disk plus the examples the trainer would read."""
+    tsv, clips_dir = _corpus(root, rows=rows)
+    clips = preprocess.load_clips(tsv, clips_dir)
+    pcm_cache.write_cache(clips, root / "cache")
+    return clips, data.read_manifest(root / "cache" / "manifest.jsonl")
 
 
 # -- the mixer --------------------------------------------------------------
@@ -143,7 +160,7 @@ def test_a_silent_bed_is_refused_rather_than_given_infinite_gain() -> None:
 
 
 def test_rir_spreads_a_spike_past_itself() -> None:
-    """Convolution is the point of the waveform cache: the tail is new audio."""
+    """Convolution is the point of the waveform path: the tail is new audio."""
     impulse = np.zeros(8000, dtype=np.float32)
     impulse[100] = 1.0
 
@@ -227,14 +244,21 @@ def test_a_mixture_that_would_clip_is_scaled_not_clipped() -> None:
     assert abs(measured - 5.0) < 0.5, measured
 
 
-def test_a_missing_noise_folder_is_an_error_not_a_silent_clean_cache() -> None:
+def test_an_inert_augmenter_is_a_no_op() -> None:
+    speech = _tone(0.5)
+    memset = augment.Augmenter({})
+    assert memset.active is False, memset.describe()
+    out, record = memset.apply(speech)
+    assert np.array_equal(out, speech), "an inert augmenter modified the audio"
+    assert record["noise"] is None and record["rir"] is None, record
+
+
+def test_a_missing_noise_folder_is_an_error_not_a_silent_clean_run() -> None:
     with tempfile.TemporaryDirectory() as folder:
         root = pathlib.Path(folder)
         (root / "noise").mkdir()
-        tsv, clips_dir = _corpus(root, rows=2)
-        clips = preprocess.load_clips(tsv, clips_dir)
         try:
-            pcm_cache.write_cache(clips, root / "cache", _config(root, p_rir=0.0))
+            _augmenter(root, p_rir=0.0)
         except ValueError as error:
             assert "noise" in str(error), error
             return
@@ -243,23 +267,78 @@ def test_a_missing_noise_folder_is_an_error_not_a_silent_clean_cache() -> None:
 
 def test_a_spectrogram_augment_block_is_refused() -> None:
     try:
-        pcm_cache.augment_config({"augment": {"stage": "spectrogram", "p_noise": 0.5}})
+        augment.Augmenter.from_config({"augment": {"stage": "spectrogram", "p_noise": 0.5}})
     except ValueError as error:
         assert "waveform" in str(error), error
         return
     raise AssertionError("a spectrogram-domain augmentation stage was accepted")
 
 
+# -- augmentation at window time --------------------------------------------
+
+
+def test_two_epochs_of_one_clip_are_two_variants() -> None:
+    """The whole point of moving the mix into the loop: no repeated variant."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        _beds_and_rirs(root)
+        _, examples = _cached(root, rows=2)
+        before = np.load(examples[0].media).copy()
+        window = shape.Window(frames=FRAMES)
+        augmenter = _augmenter(root)
+
+        first = data.collate(examples[:1], window, augmenter=augmenter)["features"]
+        second = data.collate(examples[:1], window, augmenter=augmenter)["features"]
+        assert not np.allclose(first, second), "both epochs were handed the same variant"
+        # ... and the cache is still dry: augmentation happened on the window.
+        assert np.array_equal(np.load(examples[0].media), before), "the cache was rewritten"
+
+
+def test_the_window_augmentation_reaches_the_features() -> None:
+    """A noisy window must not look like the clean one the cache holds."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        _beds_and_rirs(root)
+        _, examples = _cached(root, rows=2)
+        window = shape.Window(frames=FRAMES)
+
+        dry = data.collate(examples[:1], window, augmenter=augment.Augmenter({}))["features"]
+        plain = data.collate(examples[:1], window)["features"]
+        assert np.allclose(dry, plain), "an inert augmenter is not a no-op"
+
+        noisy = data.collate(
+            examples[:1], window, augmenter=_augmenter(root, 0, p_rir=0.0)
+        )["features"]
+        # Noise lifts the quiet mel bands; a tone in quiet audio has a tall floor.
+        assert float(noisy.min()) > float(dry.min()), (noisy.min(), dry.min())
+
+
+def test_a_waveform_augmenter_never_touches_a_cached_logmel() -> None:
+    """Replay is a spectrogram: the augmenter must leave it byte-for-byte alone."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        _beds_and_rirs(root)
+        media = root / "replay.npy"
+        array = np.random.default_rng(0).standard_normal((FRAMES, preprocess.N_MELS))
+        np.save(media, array.astype(np.float32))
+        example = data.Example(
+            id="replay-0", speaker="s", text="play", media=media, kind="logmel"
+        )
+        window = shape.Window(frames=FRAMES)
+
+        dry = data.collate([example], window)["features"]
+        wet = data.collate([example], window, augmenter=_augmenter(root))["features"]
+        assert np.array_equal(dry, wet), "a spectrogram was augmented as audio"
+
+
 # -- the writer -------------------------------------------------------------
 
 
-def test_writer_caches_augmented_pcm_and_a_trainable_manifest() -> None:
+def test_writer_caches_dry_pcm_and_a_trainable_manifest() -> None:
     with tempfile.TemporaryDirectory() as folder:
         root = pathlib.Path(folder)
         tsv, clips_dir = _corpus(root, rows=4)
-        noise_dir, rir_dir = _beds_and_rirs(root)
-        config_path = root / "finetune.json"
-        config_path.write_text(json.dumps(_config(root)), encoding="utf-8")
+        _beds_and_rirs(root)
         out = root / "cache"
 
         assert (
@@ -271,8 +350,6 @@ def test_writer_caches_augmented_pcm_and_a_trainable_manifest() -> None:
                     str(clips_dir),
                     "--out",
                     str(out),
-                    "--config",
-                    str(config_path),
                     "--val-fraction",
                     "0.5",
                 ]
@@ -284,20 +361,21 @@ def test_writer_caches_augmented_pcm_and_a_trainable_manifest() -> None:
         assert summary["kept"] == 4, summary
         assert summary["sample_rate"] == preprocess.SAMPLE_RATE, summary
         assert summary["source_rates"] == {"32000": 4}, summary["source_rates"]
-        assert summary["augment"]["augmented"] == {"noise": 4, "rir": 4}, summary["augment"]
-        assert summary["augment"]["noise_beds"] == 2, summary["augment"]
         assert summary["split"]["by"] == "clip", summary["split"]
         assert summary["split"]["train"] and summary["split"]["val"], summary["split"]
-        low, high = summary["augment"]["snr_applied"]
-        assert 5.0 <= low <= high <= 20.0, (low, high)
-        assert summary["augment"]["variants_per_clip"] == 1, summary["augment"]
+        # The cache says out loud that the mixing is the trainer's job.
+        assert summary["augment"]["applied"] == "train-time", summary["augment"]
 
         examples = data.read_manifest(out / "manifest.jsonl")
         assert len(examples) == 4, len(examples)
         assert {example.kind for example in examples} == {"pcm"}, examples[0]
-        pcm = data.load_pcm(examples[0].media)
-        assert pcm.ndim == 1, pcm.shape
-        assert abs(pcm.shape[0] - 0.8 * preprocess.SAMPLE_RATE) < 2, pcm.shape
+
+        # The bytes on disk are the band-limited clip and nothing else.
+        clips = {clip.id: clip for clip in preprocess.load_clips(tsv, clips_dir)}
+        for example in examples:
+            audio, rate = preprocess.read_audio(clips[example.id].audio)
+            expected = preprocess.resample(audio, rate).astype(pcm_cache.CACHE_DTYPE)
+            assert np.array_equal(np.load(example.media), expected), example.id
 
         batch = data.collate(examples[:2], shape.Window(frames=FRAMES))
         assert batch["features"].shape == (2, FRAMES, preprocess.N_MELS), batch["features"].shape
@@ -309,8 +387,8 @@ def test_writer_caches_augmented_pcm_and_a_trainable_manifest() -> None:
             json.loads(line)
             for line in (out / "manifest.jsonl").read_text(encoding="utf-8").splitlines()
         ]
-        assert all(row["augmentation"]["noise"] for row in rows), rows[0]
-        assert all(5.0 <= row["augmentation"]["snr_db"] <= 20.0 for row in rows)
+        assert all(row["kind"] == "pcm" for row in rows), rows[0]
+        assert all("augmentation" not in row for row in rows), rows[0]
 
 
 def test_writer_is_deterministic_for_a_seed() -> None:
@@ -319,11 +397,10 @@ def test_writer_is_deterministic_for_a_seed() -> None:
         tsv, clips_dir = _corpus(root, rows=3)
         _beds_and_rirs(root)
         clips = preprocess.load_clips(tsv, clips_dir)
-        first = pcm_cache.write_cache(clips, root / "a", _config(root), seed=1)
-        second = pcm_cache.write_cache(clips, root / "b", _config(root), seed=1)
-        assert first["augment"] == second["augment"], (first["augment"], second["augment"])
-        for row in first["kept"], second["kept"]:
-            assert row == 3, row
+        first = pcm_cache.write_cache(clips, root / "a", seed=1)
+        second = pcm_cache.write_cache(clips, root / "b", seed=1)
+        assert first["kept"] == second["kept"] == 3, (first["kept"], second["kept"])
+        assert first["split"] == second["split"], (first["split"], second["split"])
         for clip in clips:
             left = np.load(root / "a" / "pcm" / f"{clip.id}.npy")
             right = np.load(root / "b" / "pcm" / f"{clip.id}.npy")
@@ -338,23 +415,16 @@ def test_writer_drops_clips_the_window_cannot_hold() -> None:
         with (root / "recordings.tsv").open("a", encoding="utf-8") as handle:
             handle.write("driver\tlong.wav\ttoo long to hold\t0\t0\n")
         clips = preprocess.load_clips(tsv, clips_dir)
-        summary = pcm_cache.write_cache(
-            clips, root / "cache", _config(root, p_noise=0.0, p_rir=0.0), max_seconds=1.0
-        )
+        summary = pcm_cache.write_cache(clips, root / "cache", max_seconds=1.0)
         assert summary["kept"] == 4, summary
         assert summary["dropped"] == {"longer_than_window": 1}, summary["dropped"]
-        assert summary["augment"]["augmented"] == {"noise": 0, "rir": 0}, summary["augment"]
 
 
 def test_a_cached_clip_reaches_the_model_as_its_own_audio() -> None:
     """The window is cut from the waveform, so the features are the clip's own mel."""
     with tempfile.TemporaryDirectory() as folder:
         root = pathlib.Path(folder)
-        tsv, clips_dir = _corpus(root, rows=2)
-        _beds_and_rirs(root)
-        clips = preprocess.load_clips(tsv, clips_dir)
-        pcm_cache.write_cache(clips, root / "cache", _config(root, p_noise=0.0, p_rir=0.0))
-        examples = data.read_manifest(root / "cache" / "manifest.jsonl")
+        _, examples = _cached(root, rows=2)
 
         # A window that fits inside the clip, so the crop is a crop and not a pad.
         frames = 50

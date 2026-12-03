@@ -19,6 +19,12 @@ at window time.  That is what lets the fine-tune stage cache raw audio without
 any second cache: the front-end runs per batch instead of once, which is cheap
 because the fine-tune corpus is small, and it means a fixed 5 s window is a
 waveform crop rather than a crop of already-windowed frames.
+
+It is also where the per-epoch augmentation goes.  ``collate`` hands each PCM
+window to an ``stt.augment.Augmenter`` before the mel front-end runs, so the clip
+on disk stays dry and a clip is a new room and a new SNR every epoch.  Log-mel rows
+are never augmented: they are spectrograms, reverb is a convolution, and the replay
+corpus is deliberately the clean condition the pretrain stage trained on.
 """
 
 from __future__ import annotations
@@ -198,6 +204,7 @@ def pcm_window(
     frames: int,
     rng: np.random.Generator | None = None,
     n_mels: int = 40,
+    augmenter=None,
 ) -> tuple[np.ndarray, int]:
     """Cut or pad one PCM clip to ``frames`` mel frames and run the front-end.
 
@@ -206,6 +213,11 @@ def pcm_window(
     training on it teaches the blank output the decoder relies on.  The padded
     frames count as valid input too -- they are 2 s of quiet rather than 2 s of
     unknown, and CTC should see the whole window.
+
+    ``augmenter`` runs on the window rather than on the file: the crop is the audio
+    the model will actually see, so reverb is convolved onto exactly that and the
+    padded silence is noise-filled the way an idle car cabin is.  It draws from its
+    own generator, so a fresh variant per call -- per epoch -- is the default.
 
     The mel front-end is imported here, not at module scope, because
     ``stt.preprocess`` imports this module: the cache writer writes what this
@@ -234,6 +246,9 @@ def pcm_window(
         signal = signal[start : start + length]
     else:
         signal = np.pad(signal, (0, length - signal.shape[0]))
+
+    if augmenter is not None:
+        signal, _ = augmenter.apply(signal)
 
     mel = preprocess.log_mel(signal, sample_rate=preprocess.SAMPLE_RATE, n_mels=n_mels)
     window, _ = fit_window(mel, frames, rng)
@@ -275,8 +290,13 @@ def collate(
     window,
     n_mels: int = 40,
     rng: np.random.Generator | None = None,
+    augmenter=None,
 ) -> dict:
-    """Turn a list of examples into one fixed-shape batch."""
+    """Turn a list of examples into one fixed-shape batch.
+
+    ``augmenter`` applies to PCM rows only; see the module docstring for why a
+    cached log-mel is left alone.
+    """
     features: list[np.ndarray] = []
     input_frames: list[int] = []
     targets: list[list[int]] = []
@@ -285,7 +305,9 @@ def collate(
 
     for example in examples:
         if example.kind == "pcm":
-            stacked, valid = pcm_window(load_pcm(example.media), window.frames, rng, n_mels)
+            stacked, valid = pcm_window(
+                load_pcm(example.media), window.frames, rng, n_mels, augmenter
+            )
         else:
             array = load_features(example.media, n_mels)
             stacked, valid = fit_window(array, window.frames, rng)
@@ -311,6 +333,7 @@ def batches(
     n_mels: int = 40,
     rng: np.random.Generator | None = None,
     shuffle: bool = True,
+    augmenter=None,
 ):
     """Yield batches over ``examples`` for one epoch."""
     if batch_size < 1:
@@ -325,4 +348,4 @@ def batches(
 
     for start in range(0, len(order), batch_size):
         chunk = [examples[index] for index in order[start : start + batch_size]]
-        yield collate(chunk, window, n_mels=n_mels, rng=rng)
+        yield collate(chunk, window, n_mels=n_mels, rng=rng, augmenter=augmenter)

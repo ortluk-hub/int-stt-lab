@@ -62,7 +62,7 @@
     "p_noise": 0.7,
     "p_rir": 0.4,
     "stage": "waveform",
-    "comment": "Waveform, before the mel front-end: convolving reverb onto a spectrogram is meaningless. This is why the fine-tune set caches PCM while pretrain caches log-mels."
+    "comment": "Waveform, before the mel front-end, and applied per epoch by the trainer to the cached PCM window: convolving reverb onto a spectrogram is meaningless, and a variant baked into the cache is the one variant every epoch would see. This is why the fine-tune set caches PCM while pretrain caches log-mels."
   },
   "notes": [
     "train.val_split is clip, not speaker: the fine-tune corpus is one person in one car, so a speaker-disjoint split is impossible. The validation CER therefore includes some same-speaker memorisation; the summary records the choice rather than hiding it.",

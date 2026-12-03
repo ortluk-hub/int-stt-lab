@@ -263,6 +263,84 @@ def test_finetune_trains_from_a_pcm_cache_with_logmel_replay() -> None:
         assert (out / "model_qdq.onnx").exists()
 
 
+def _augment_dirs(root: pathlib.Path) -> dict:
+    """A noise bed, an RIR and the ``augment`` block that names them.
+
+    Written as WAV files rather than as arrays because the trainer loads them
+    through ``augment.load_beds``, which decodes whatever the user recorded.
+    """
+    import soundfile
+
+    generator = np.random.default_rng(3)
+    noise = root / "noise"
+    rir = root / "rir"
+    noise.mkdir(parents=True, exist_ok=True)
+    rir.mkdir(parents=True, exist_ok=True)
+    bed = 0.1 * generator.standard_normal(32000).astype(np.float32)
+    decay = np.exp(-np.arange(1600) / 240.0)
+    room = (generator.standard_normal(1600) * decay).astype(np.float32)
+    soundfile.write(str(noise / "cabin.wav"), bed, 32000)
+    soundfile.write(str(rir / "cabin.wav"), room, 32000)
+    return {
+        "noise_beds": str(noise),
+        "rir": str(rir),
+        "snr_db": [5, 20],
+        "p_noise": 1.0,
+        "p_rir": 1.0,
+        "stage": "waveform",
+    }
+
+
+def test_finetune_augments_every_epoch_without_touching_the_cache() -> None:
+    """The stage-two mix runs in the loop: the cached PCM is still dry afterwards."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        manifest = _pcm_manifest(root, rows=8, speakers=2)
+        before = {
+            example.media: example.media.read_bytes()
+            for example in data.read_manifest(manifest)
+        }
+        out = root / "run"
+
+        cfg = {
+            "stage": "finetune",
+            "model": MODEL_CFG,
+            "shape": {"frames": FRAMES, "batch": 1},
+            "qat": QAT_CFG,
+            "augment": _augment_dirs(root),
+            "train": TRAIN_CFG,
+        }
+        summary = trainer.train(cfg, manifest, out, device="cpu")
+
+        assert summary["augment"]["active"] is True, summary["augment"]
+        assert summary["augment"]["noise_beds"] == 1, summary["augment"]
+        assert summary["augment"]["rirs"] == 1, summary["augment"]
+        assert summary["augment"]["snr_db"] == [5.0, 20.0], summary["augment"]
+        for record in summary["history"]:
+            assert np.isfinite(record["train_loss"]), record
+        # Augmentation is a training-time operation: rewriting the cache would put
+        # the reverb back on every epoch twice over.
+        for path, payload in before.items():
+            assert path.read_bytes() == payload, f"{path.name} was rewritten by training"
+
+
+def test_finetune_without_an_augment_block_is_clean_and_says_so() -> None:
+    """No block is a legitimate config, and the summary must not claim otherwise."""
+    with tempfile.TemporaryDirectory() as folder:
+        root = pathlib.Path(folder)
+        manifest = _pcm_manifest(root, rows=6, speakers=2)
+        cfg = {
+            "stage": "finetune",
+            "model": MODEL_CFG,
+            "shape": {"frames": FRAMES, "batch": 1},
+            "qat": QAT_CFG,
+            "train": {**TRAIN_CFG, "epochs": 1},
+        }
+        summary = trainer.train(cfg, manifest, root / "run", device="cpu")
+    assert summary["augment"]["active"] is False, summary["augment"]
+    assert summary["augment"]["noise_beds"] == 0, summary["augment"]
+
+
 def test_pcm_and_logmel_windows_come_from_the_same_manifest_reader() -> None:
     """Both kinds reach ``collate`` as ``[frames, n_mels]`` float32."""
     with tempfile.TemporaryDirectory() as folder:

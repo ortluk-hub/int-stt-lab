@@ -9,10 +9,13 @@ parameter name ``weight``, that load is a checked ``strict=False`` rather than a
 conversion script.  ``_load_checkpoint`` refuses anything missing that is not a
 fake-quant buffer.
 
-What the loop deliberately does not do is feature extraction.  The front-end runs
-once, offline: mel frames for three thousand hours are cheap to store and
-expensive to recompute every epoch, and the fine-tune stage has to mix noise onto
-the *waveform* anyway (see ``augment.stage`` in the configs).
+What the loop deliberately does not do is feature extraction for pretraining.  The
+front-end runs once, offline: mel frames for three thousand hours are cheap to
+store and expensive to recompute every epoch.  The fine-tune stage is the
+exception, because its noise and reverb have to reach the *waveform* (see
+``augment``), and it is cheaper to mix one 5 s window than to store an augmented
+copy of every variant: ``augment.Augmenter`` runs once per window per epoch, so a
+clip is a different room and a different SNR every time it comes round.
 
 Lengths
 -------
@@ -35,7 +38,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from . import data, export, qat, replay, text
+from . import augment, data, export, qat, replay, text
 from . import model as model_module
 from . import shape as shape_module
 
@@ -279,6 +282,14 @@ def train(
         examples, float(train_cfg.get("val_fraction", 0.05)), seed, by=split_by
     )
 
+    # Decoded once, before the loop: a config that promises car noise with no
+    # folder to take it from fails here, not after an epoch of clean audio.
+    augmenter = augment.Augmenter.from_config(cfg, seed=seed)
+    # Validation keeps one draw for the whole run so its loss is comparable between
+    # epochs -- a validation set that re-drew its noise every epoch would report
+    # the draw's difficulty as much as the model's progress.
+    val_augmenter = augmenter.with_seed([seed, 1])
+
     ratio = float(cfg.get("replay", {}).get("ratio", 0.0)) if quantised else 0.0
     replay_examples: list[data.Example] = []
     if ratio:
@@ -301,6 +312,8 @@ def train(
     total_steps = max(per_epoch * max(epochs - start_epoch, 1), 1)
 
     def replay_stream():
+        # No augmenter: replay rows are cached log-mels, and the replay corpus is
+        # the clean condition that stage one was trained on.
         return data.batches(
             replay_examples, batch_size, window, n_mels=n_mels, rng=rng, shuffle=True
         )
@@ -319,7 +332,13 @@ def train(
     for epoch in range(start_epoch, epochs):
         primary = _take(
             data.batches(
-                split["train"], batch_size, window, n_mels=n_mels, rng=rng, shuffle=True
+                split["train"],
+                batch_size,
+                window,
+                n_mels=n_mels,
+                rng=rng,
+                shuffle=True,
+                augmenter=augmenter,
             ),
             steps_per_epoch,
         )
@@ -331,7 +350,13 @@ def train(
         metrics = evaluate(
             model,
             data.batches(
-                split["val"], batch_size, window, n_mels=n_mels, rng=None, shuffle=False
+                split["val"],
+                batch_size,
+                window,
+                n_mels=n_mels,
+                rng=None,
+                shuffle=False,
+                augmenter=val_augmenter,
             ),
             criterion,
             cfg.get("text", {}).get("targets", "spoken"),
@@ -414,6 +439,9 @@ def train(
         # Recorded because a clip-level split on a one-speaker corpus reports a
         # validation CER that is partly memorisation, and that has to be visible.
         "val_split": split_by,
+        # What the fine-tune mix actually was, so a run is readable without the
+        # config file it was launched with.
+        "augment": augmenter.describe(),
         "quantised": quantised,
         "replay_ratio": ratio,
         "best_val_loss": None if best == float("inf") else best,

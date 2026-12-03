@@ -1,4 +1,12 @@
-"""Waveform augmentation for the fine-tune cache.
+"""Waveform augmentation for the fine-tune stage.
+
+When it runs
+------------
+Per epoch, in the training loop: ``Augmenter`` is handed each PCM window as the
+trainer builds a batch, so a clip seen fifteen times is fifteen variants.  The
+fine-tune cache on disk stays dry (``stt.pcm_cache``), because a variant baked
+into the cache is the only variant the model ever sees, and it is also the one
+that gets convolved twice the moment the loop mixes its own reverb on top.
 
 Why the waveform
 ----------------
@@ -37,6 +45,7 @@ log-mels, so the only sample-rate decision made here is the band-limited one
 
 from __future__ import annotations
 
+import copy
 import pathlib
 
 import numpy as np
@@ -226,6 +235,11 @@ def validate(cfg: dict) -> dict:
     return resolved
 
 
+def _record() -> dict:
+    """The shape of an augmentation record: what was applied, and how loud it got."""
+    return {"noise": None, "snr_db": None, "rir": None, "peak": None, "scale": 1.0}
+
+
 def augment(
     speech: np.ndarray,
     cfg: dict,
@@ -235,13 +249,13 @@ def augment(
 ) -> tuple[np.ndarray, dict]:
     """Apply the configured reverb and noise to one clip.
 
-    Returns the augmented samples and a record of exactly what was applied, which
-    goes into the manifest: a cache whose summary says "70% noisy" is not
-    reproducible unless each row says which bed and which SNR it got.
+    Returns the augmented samples and a record of exactly what was applied.  The
+    record is what makes a draw inspectable: a run whose summary says "70% noisy"
+    is not reproducible unless the draw left behind which bed and which SNR it got.
     """
     resolved = validate(cfg)
     audio = np.asarray(speech, dtype=np.float32)
-    record: dict = {"noise": None, "snr_db": None, "rir": None, "peak": None, "scale": 1.0}
+    record: dict = _record()
 
     if resolved["p_rir"] > 0.0 and rng.random() < resolved["p_rir"]:
         if not rirs:
@@ -268,3 +282,109 @@ def augment(
         record["scale"] = round(scale, 6)
 
     return audio, record
+
+
+class Augmenter:
+    """The ``augment`` block, resolved once and applied to training windows.
+
+    One instance per run, holding its own generator: every ``apply`` advances it,
+    so consecutive epochs draw different rooms and different SNRs from the same
+    clip.  Loading the beds and RIRs happens in ``from_config`` and nowhere else,
+    because decoding a folder of car recordings per batch would cost more than the
+    forward pass.
+
+    An augmenter with both probabilities at zero is legitimate -- it is what a
+    config with no ``augment`` block resolves to -- and it loads nothing.
+
+    The SNR is measured over the window it is given, padded silence included (see
+    ``mix_noise``).  A window that is mostly padding therefore gets a bed relative
+    to that quieter RMS rather than to the speech alone.
+    """
+
+    def __init__(
+        self,
+        cfg: dict,
+        beds: list[tuple[str, np.ndarray]] | None = None,
+        rirs: list[tuple[str, np.ndarray]] | None = None,
+        seed: int | list[int] = 0,
+    ) -> None:
+        if not isinstance(cfg, dict):
+            raise ValueError("the augment block must be a JSON object")
+        self.cfg = validate(cfg)
+        self.beds = list(beds or ())
+        self.rirs = list(rirs or ())
+        self.rng = np.random.default_rng(seed)
+
+    @property
+    def active(self) -> bool:
+        """Whether this augmenter will change a window at all."""
+        return self.cfg["p_noise"] > 0.0 or self.cfg["p_rir"] > 0.0
+
+    @classmethod
+    def from_config(
+        cls,
+        config: dict | None,
+        *,
+        noise_dir: str | pathlib.Path | None = None,
+        rir_dir: str | pathlib.Path | None = None,
+        seed: int | list[int] = 0,
+    ) -> "Augmenter":
+        """Resolve a stage config into an augmenter, decoding the audio it needs.
+
+        A probability above zero with no folder named -- or an empty one -- is an
+        error rather than a quiet fallback to clean audio: a run that believes it
+        trained on car noise and did not is worse than one that stopped.
+        """
+        if config is not None and not isinstance(config, dict):
+            raise ValueError("the config must be a JSON object")
+        block = (config or {}).get("augment") or {}
+        if not isinstance(block, dict):
+            raise ValueError("the augment block must be a JSON object")
+        resolved = validate(block)
+
+        beds: list[tuple[str, np.ndarray]] = []
+        rirs: list[tuple[str, np.ndarray]] = []
+        if resolved["p_noise"] > 0.0:
+            source = noise_dir if noise_dir is not None else block.get("noise_beds")
+            if not source:
+                raise ValueError(
+                    "augment.p_noise is set but the config names no augment.noise_beds folder"
+                )
+            beds = load_beds(source)
+        if resolved["p_rir"] > 0.0:
+            source = rir_dir if rir_dir is not None else block.get("rir")
+            if not source:
+                raise ValueError("augment.p_rir is set but the config names no augment.rir folder")
+            rirs = load_rirs(source)
+        return cls(resolved, beds, rirs, seed)
+
+    def with_seed(self, seed: int | list[int]) -> "Augmenter":
+        """A twin sharing the decoded beds and RIRs, with its own generator.
+
+        Validation needs the same augmentation twice -- once per epoch -- so that
+        its loss is comparable between epochs; the training stream is the one that
+        re-draws.  Sharing the arrays keeps a second copy of an hour of noise out
+        of memory.
+        """
+        twin = copy.copy(self)
+        twin.rng = np.random.default_rng(seed)
+        return twin
+
+    def apply(self, speech: np.ndarray) -> tuple[np.ndarray, dict]:
+        """Augment one window; returns the samples and what was applied."""
+        audio = np.asarray(speech, dtype=np.float32)
+        if not self.active:
+            return audio, _record()
+        return augment(audio, self.cfg, self.beds, self.rirs, self.rng)
+
+    def describe(self) -> dict:
+        """What a run summary should record about the augmentation it used."""
+        return {
+            "stage": self.cfg["stage"],
+            "active": self.active,
+            "snr_db": list(self.cfg["snr_db"]),
+            "p_noise": self.cfg["p_noise"],
+            "p_rir": self.cfg["p_rir"],
+            "noise_beds": len(self.beds),
+            "rirs": len(self.rirs),
+        }
