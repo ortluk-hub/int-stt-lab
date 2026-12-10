@@ -131,11 +131,56 @@ def export_float_onnx(
 
 # The only things in this model that round or clamp are the fake-quant modules
 # (and, after BatchNorm folds, nothing else).  If one of these appears in the
-# float graph, the wrappers were still attached while it was traced.
+# float graph, the wrappers were still attached while it was traced.  A
+# deployment graph is the one exception, and only for the log floor of the
+# front-end: that Clip is a clamp to a fixed physical floor, not rounding.
 _FAKE_QUANT_RESIDUE = ("Round", "Clip")
 
 
-def assert_no_fake_quant_residue(path: str) -> None:
+def _constants(graph) -> dict[str, np.ndarray]:
+    """Every constant a node can read: initialisers and folded Constant nodes.
+
+    The TorchScript exporter writes a scalar clamp bound as a ``Constant`` node
+    rather than an initialiser, so resolving both is what makes the Clip check
+    work on a real graph instead of only on a hand-built one.
+    """
+    values = {
+        initialiser.name: numpy_helper.to_array(initialiser)
+        for initialiser in graph.initializer
+    }
+    for node in graph.node:
+        if node.op_type != "Constant" or len(node.output) != 1:
+            continue
+        for attribute in node.attribute:
+            if attribute.name == "value":
+                values[node.output[0]] = numpy_helper.to_array(attribute.t)
+            elif attribute.name in ("value_float", "value_int"):
+                values[node.output[0]] = np.array(attribute.f, dtype=np.float32)
+    return values
+
+
+def _clip_min(node, constants: dict[str, np.ndarray], allowed: float) -> bool:
+    """True when this Clip clamps to exactly ``allowed`` and nothing else.
+
+    The deploy graph's only legitimate Clip is ``log(clamp(mel, LOG_FLOOR))``.  A
+    fake-quant Clip clamps to the quantisation range (+-127 for int8), and also
+    carries a max, so requiring both a floor-equal min and no max keeps the two
+    apart without guessing from node names.
+    """
+    if len(node.input) < 2 or node.input[1] == "":
+        return False
+    if len(node.input) > 2 and node.input[2] != "":
+        return False
+    value = constants.get(node.input[1])
+    if value is None:
+        return False
+    flat = np.asarray(value, dtype=np.float32).reshape(-1)
+    if flat.size != 1:
+        return False
+    return float(flat[0]) == float(np.float32(allowed))
+
+
+def assert_no_fake_quant_residue(path: str, allowed_clip_min: float | None = None) -> None:
     """The float graph must be plain Conv/Gemm; rounding is QDQ's job.
 
     ``QATConv1d``/``QATLinear`` apply their quantise-dequantise as tensor
@@ -144,14 +189,299 @@ def assert_no_fake_quant_residue(path: str) -> None:
     properly, and a ``Clip-13`` the converter does not accept.  ``qat.strip_qat``
     removes the wrappers before export; this check turns a forgotten call into a
     failing export instead of a graph that quietly needs unsupported ops.
+
+    ``allowed_clip_min`` exists for ``export_deploy_onnx``: the graph-embedded
+    front-end clamps mel energies to ``preprocess.LOG_FLOOR`` before the log, and
+    that clamp is not fake-quant.  Only a Clip whose minimum is *exactly* that
+    value and which has no maximum is excused, so a wrapper's +-127 clamp still
+    fails.  The default of ``None`` keeps the old strict behaviour.
     """
     graph = onnx.load(path).graph
-    found = sorted({node.op_type for node in graph.node if node.op_type in _FAKE_QUANT_RESIDUE})
+    constants = _constants(graph) if allowed_clip_min is not None else {}
+    found: set[str] = set()
+    for node in graph.node:
+        if node.op_type not in _FAKE_QUANT_RESIDUE:
+            continue
+        if (
+            node.op_type == "Clip"
+            and allowed_clip_min is not None
+            and _clip_min(node, constants, allowed_clip_min)
+        ):
+            continue
+        found.add(node.op_type)
     if found:
         raise AssertionError(
-            f"{path} still contains fake-quant arithmetic {found}; call "
+            f"{path} still contains fake-quant arithmetic {sorted(found)}; call "
             "qat.strip_qat(model) after collect_qparams and before exporting"
         )
+
+
+def export_deploy_onnx(
+    model,
+    path: str,
+    *,
+    frames: int,
+    n_mels: int,
+    batch: int = 1,
+    opset: int = 13,
+    frontend=None,
+) -> str:
+    """Export the front-end and the encoder as one graph whose input is PCM.
+
+    The model does not take audio, it takes log-mel frames, so a package that
+    ships only the encoder assumes the app owns a second, hand-written extractor.
+    Two implementations of the same front-end drift -- a periodic Hann here, a
+    20 Hz mel floor there -- and the resulting input mismatch is indistinguishable
+    from model error on device.  So the front-end goes into the artifact: this
+    graph takes ``[batch, frames * hop]`` float32 PCM at 32 kHz and returns logits,
+    and there is nothing left for the app to reimplement.
+
+    The front-end is fixed-weight and stays float.  Its operators never receive a
+    QDQ pair from ``insert_qdq`` (they are buffers read by ``F.conv1d``, so no entry
+    is recorded for them), which is deliberate: an int8 transform quantises the
+    amplitudes *before* the log and destroys the small bins that carry quiet
+    speech.  What the HTP runs is the encoder; the transform is the converter's
+    problem to place, and ``frontend.constants()`` is written into the model
+    metadata so the artifact states its own contract.
+
+    That last point is the reason the front-end is in the package at all.  Shipping
+    it does not mean it has to run on the NPU: a converter that keeps these
+    operators on the CPU, or an app that runs the sidecar instead, produces the
+    same frames and is equally correct.  What the package fixes is the input
+    contract -- 32 kHz, exactly ``frames * hop`` samples, these tables -- and the
+    metadata says so with ``"frontend_placement": "unspecified"``.
+
+    ``static`` is not an option here.  An HTP context binary pins batch and time,
+    and a PCM-input graph has to pin the sample count too: the front-end refuses
+    anything but ``frames * hop`` samples rather than silently resampling.
+    """
+    import torch
+
+    from . import frontend as frontend_module
+    from . import preprocess
+
+    extractor = frontend_module.MelFrontEnd(frames, n_mels) if frontend is None else frontend
+    samples = int(getattr(extractor, "samples", frontend_module.samples_for(frames)))
+    if samples != frontend_module.samples_for(frames):
+        raise ValueError(
+            f"the front-end consumes {samples} samples but {frames} frames need "
+            f"{frontend_module.samples_for(frames)}"
+        )
+
+    class Deploy(torch.nn.Module):
+        """PCM in, logits out; the two halves are exported as one artifact."""
+
+        def __init__(self, extractor, encoder) -> None:
+            super().__init__()
+            self.frontend = extractor
+            self.encoder = encoder
+
+        def forward(self, pcm):
+            return self.encoder(self.frontend(pcm))
+
+    deploy = Deploy(extractor, model).eval()
+    dummy = torch.zeros(batch, samples)
+    kwargs: dict[str, Any] = {
+        "opset_version": opset,
+        "input_names": ["pcm"],
+        "output_names": ["logits"],
+        "do_constant_folding": True,
+    }
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        kwargs["dynamo"] = False
+    with torch.no_grad():
+        torch.onnx.export(deploy, (dummy,), path, **kwargs)
+
+    # A static graph should not ship dynamic pad arguments.  The exporter writes
+    # them as a constant expression; fold it and drop whatever that leaves dead.
+    exported = onnx.load(path)
+    folded = _freeze_pad_arguments(exported)
+    pruned = _prune_dead_nodes(exported.graph)
+    onnx.checker.check_model(exported)
+    onnx.save(exported, path)
+
+    # The log floor is the one Clip this graph is allowed to keep.
+    assert_no_fake_quant_residue(path, allowed_clip_min=preprocess.LOG_FLOOR)
+
+    exported = onnx.load(path)
+    contract = frontend_module.constants(n_mels)
+    contract.update(
+        {
+            "frames": int(frames),
+            "batch": int(batch),
+            "pcm_samples": samples,
+            "input": "pcm",
+            "output": "logits",
+            "frontend_in_graph": True,
+            "frontend_quantised": False,
+            # Where the arithmetic runs is not part of the contract; the tables are.
+            "frontend_placement": "unspecified",
+            "folded_pad_arguments": folded,
+            "pruned_nodes": pruned["nodes"],
+            "pruned_initialisers": pruned["initialisers"],
+        }
+    )
+    # The exporter leaves batch and time unset on the output even though the graph
+    # is pinned.  HTP compiles against declared shapes, so state them: the encoder
+    # subsamples by ``model.subsampling`` and the head fixes the vocabulary.
+    subsampling = int(getattr(model, "subsampling", 4) or 4)
+    vocab = int(getattr(model, "vocab_size", 0) or 0)
+    if vocab and frames >= subsampling:
+        contract["logit_steps"] = int(frames) // subsampling
+        contract["vocab_size"] = vocab
+        shape = exported.graph.output[0].type.tensor_type.shape
+        del shape.dim[:]
+        for value in (int(batch), int(frames) // subsampling, vocab):
+            dimension = shape.dim.add()
+            dimension.dim_value = value
+
+    helper.set_model_props(
+        exported,
+        {
+            "stt_frontend": json.dumps(contract, sort_keys=True),
+            "stt_output_frames": str(int(frames)),
+        },
+    )
+    onnx.checker.check_model(exported)
+    onnx.save(exported, path)
+    return path
+
+
+def _constant_value(graph, name: str, dtype, opset_imports) -> np.ndarray | None:
+    """Evaluate ``name`` if every node it depends on is constant, else None.
+
+    The TorchScript exporter emits a ``Pad`` pads argument as a chain
+    (``ConstantOfShape`` -> ``Concat`` -> ``Reshape`` -> ``Cast``) so that a
+    general tensor could be padded.  In a graph pinned to one sample count those
+    nodes are constants, and a converter that does not fold them sees dynamic pad
+    arguments in a static graph.  Folding here is cheap and removes that question.
+    """
+    producers = {output: node for node in graph.node for output in node.output}
+    initialisers = {initialiser.name for initialiser in graph.initializer}
+    if name in initialisers:
+        return None
+
+    ordered: list[onnx.NodeProto] = []
+    seen: set[str] = set()
+    needed_initialisers: set[str] = set()
+
+    def walk(tensor: str) -> bool:
+        if not tensor:
+            return True
+        if tensor in seen:
+            return True
+        seen.add(tensor)
+        if tensor in initialisers:
+            needed_initialisers.add(tensor)
+            return True
+        producer = producers.get(tensor)
+        if producer is None:
+            return False
+        if producer.op_type != "Constant" and not all(walk(item) for item in producer.input):
+            return False
+        ordered.append(producer)
+        return True
+
+    if not walk(name):
+        return None
+
+    subgraph = helper.make_graph(
+        ordered,
+        "constant",
+        [],
+        [helper.make_tensor_value_info(name, TensorProto.INT64, None)],
+        initializer=[i for i in graph.initializer if i.name in needed_initialisers],
+    )
+    model = helper.make_model(subgraph, opset_imports=list(opset_imports))
+    try:
+        from onnx.reference import ReferenceEvaluator
+
+        evaluated = ReferenceEvaluator(model).run(None, {})[0]
+        return np.asarray(evaluated).astype(dtype)
+    except Exception:  # noqa: BLE001 - folding is an optimisation, not a requirement
+        return None
+
+
+def _freeze_pad_arguments(model) -> int:
+    """Replace each computable ``Pad`` pads input with a constant initialiser."""
+    graph = model.graph
+    folded = 0
+    for index, node in enumerate(graph.node):
+        if node.op_type != "Pad" or len(node.input) < 2 or not node.input[1]:
+            continue
+        value = _constant_value(graph, node.input[1], np.int64, model.opset_import)
+        if value is None:
+            continue
+        name = f"pad_pads_{index}"
+        graph.initializer.append(numpy_helper.from_array(value.reshape(-1).astype(np.int64), name))
+        node.input[1] = name
+        folded += 1
+    return folded
+
+
+def _prune_dead_nodes(graph) -> dict:
+    """Drop nodes and initialisers that nothing reads any more."""
+    used = {output.name for output in graph.output}
+    used.update(name for node in graph.node for name in node.input)
+    kept: list[onnx.NodeProto] = []
+    for node in reversed(graph.node):
+        if any(output in used for output in node.output):
+            kept.append(node)
+            used.update(name for name in node.input if name)
+    removed = len(graph.node) - len(kept)
+    del graph.node[:]
+    graph.node.extend(reversed(kept))
+
+    referenced = {name for node in graph.node for name in node.input}
+    initialisers = [i for i in graph.initializer if i.name in referenced]
+    removed_initialisers = len(graph.initializer) - len(initialisers)
+    del graph.initializer[:]
+    graph.initializer.extend(initialisers)
+    return {"nodes": removed, "initialisers": removed_initialisers}
+
+
+def assert_frontend_tables(path: str, n_mels: int) -> dict:
+    """Check the graph carries the same tables the sidecar file carries.
+
+    The package is one graph plus one table file.  If they were built from
+    different tables -- a stale ``frontend.bin`` beside a regenerated graph -- the
+    app and the graph would disagree about the input, and the symptom on device is
+    bad transcripts rather than an error.  Shapes identify the two fixed weights;
+    values are compared against ``frontend.dft_basis`` and ``frontend.mel_bank``.
+    """
+    from . import frontend as frontend_module
+
+    graph = onnx.load(path).graph
+    cos, sin = frontend_module.dft_basis()
+    expected = {
+        "dft": np.concatenate([cos, sin], axis=0)[:, None, :],
+        "mel": frontend_module.mel_bank(n_mels)[:, :, None],
+    }
+
+    found: dict[str, str] = {}
+    for initialiser in graph.initializer:
+        array = numpy_helper.to_array(initialiser)
+        if array.shape == expected["dft"].shape:
+            if not np.array_equal(array.astype(np.float32), expected["dft"]):
+                raise AssertionError(
+                    f"{initialiser.name} is a DFT basis but not the front-end's; "
+                    "regenerate the sidecar tables and this graph together"
+                )
+            found["dft"] = initialiser.name
+        elif array.shape == expected["mel"].shape:
+            if not np.array_equal(array.astype(np.float32), expected["mel"]):
+                raise AssertionError(
+                    f"{initialiser.name} is a mel bank but not the front-end's; "
+                    "regenerate the sidecar tables and this graph together"
+                )
+            found["mel"] = initialiser.name
+    missing = sorted(set(expected) - set(found))
+    if missing:
+        raise AssertionError(
+            f"{path} carries no initialiser shaped like the {missing} table; the "
+            "graph was exported without the front-end"
+        )
+    return {"dft_weight": found["dft"], "mel_weight": found["mel"], "opset": onnx.load(path).opset_import[0].version}
 
 
 def insert_qdq(src_path: str, dst_path: str, qparams: dict) -> str:
