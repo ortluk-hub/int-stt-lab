@@ -95,13 +95,50 @@ The graph also carries the contract in its own metadata (`stt_frontend`), and
 tables `frontend.py` produces. A stale table file, a mismatched mel count or a
 different version is a load error, not a silent difference.
 
+## Checking the placement with the SDK
+
+`src/stt/convert_deploy.py` runs the SDK steps on a machine that has them and
+prints one row per operator:
+
+```
+cd src && python -m stt.convert_deploy --onnx ../build/model_deploy.onnx --sdk "$QAIRT_SDK_ROOT"
+```
+
+It runs `qairt-converter --dry_run info`, then the real conversion to a DLC, then
+`qnn-context-binary-generator --backend libQnnHtp.so`, and keeps every stage's
+output in `build/qnn/logs/`. The SDK is found through `--sdk`, `QAIRT_SDK_ROOT` or
+`QNN_SDK_ROOT`.
+
+Read the table with one fact in mind: the HTP backend composes a graph whole. It
+does not move a single operator to the CPU. An operator it refuses fails the
+composition, and its log names the operator. So `CPU/other` in the table means
+"the HTP refused this operator, and it has to run outside the HTP graph" -- the one
+case where the transform belongs to the C sidecar, or to a second graph built for
+`libQnnCpu.so`. When the composition succeeds, the whole graph, front-end
+included, is on the HTP.
+
+The compose step is tried twice when it has to. The first attempt passes no
+`--config_file` at all; only if that fails *without naming an operator* is it tried
+again, with `--config-file` if you gave one, otherwise with a config generated from
+the SoC. A config written by the script is a guess about the SDK's schema, so a
+failure while reading it is reported as a setup failure: no operator row changes,
+and the run says "this says nothing about the transform". A refusal is read only
+from an operator-validation line. The tests cover that case with a fake SDK, where
+a config error that names an operator must still come out as setup.
+
+The exit code says what happened: `0` every operator accepted, `2` an operator was
+refused or the conversion failed, `3` a tool or file is missing, `4` the placement
+question was not answered -- no compose tool, a setup failure, or a compose that
+failed without naming an operator.
+
 ## Still unverified
 
 * `qairt-converter` is not available in this workspace. The graph needs
   `Pad`(reflect), `Clip`, `Log`, a `Conv` with an 800-tap kernel and a `Split` in
   front of the quantised encoder. Nothing here proves the converter accepts them.
   A CPU placement for that part is acceptable (see above); the open question is
-  acceptance, not placement.
+  acceptance, not placement. `python -m stt.convert_deploy` answers it; the tests
+  for that script run against a fake SDK, so they check the script, not the tools.
 * The device never resamples: it is handed 32 kHz PCM. 48 kHz capture must be
   band-limited and decimated by the same kernel `preprocess.resample` uses, and
   that part is not covered by these tests.
